@@ -15,7 +15,10 @@ use grammers_client::{
     peer::{Dialog, Peer},
     tl,
 };
-use grammers_session::{storages::SqliteSession, types::PeerRef};
+use grammers_session::{
+    storages::SqliteSession,
+    types::{PeerKind, PeerRef},
+};
 use ratatui::DefaultTerminal;
 use std::{
     collections::HashMap,
@@ -263,6 +266,47 @@ impl Chat {
     }
 }
 
+struct Receipt {
+    peer: PeerRef,
+    max_id: i32,
+    remaining: i32,
+    marked: bool,
+}
+
+impl Receipt {
+    async fn send(self, client: Client) -> Result<Self> {
+        let peer = self.peer;
+        let max_id = self.max_id;
+        if max_id > 0 {
+            if peer.id.kind() == PeerKind::Channel {
+                client
+                    .invoke(&tl::functions::channels::ReadHistory {
+                        channel: peer.into(),
+                        max_id,
+                    })
+                    .await?;
+            } else {
+                client
+                    .invoke(&tl::functions::messages::ReadHistory {
+                        peer: peer.into(),
+                        max_id,
+                    })
+                    .await?;
+            }
+        }
+        if self.marked {
+            client
+                .invoke(&tl::functions::messages::MarkDialogUnread {
+                    unread: false,
+                    parent_peer: None,
+                    peer: tl::types::InputDialogPeer { peer: peer.into() }.into(),
+                })
+                .await?;
+        }
+        Ok(self)
+    }
+}
+
 const PAGE: usize = 50;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +429,7 @@ struct App {
     unread_id: Option<i32>,
     selected: usize,
     bottom: usize,
+    receipt: Option<Receipt>,
     scroll: u16,
     image: Option<image::DynamicImage>,
     status: String,
@@ -400,6 +445,49 @@ impl App {
         let chat = &self.chats[self.index()?];
         Some((chat.peer.id, chat.read_until, chat.unread))
     }
+    fn visible_receipt(&self, end: usize) -> Option<Receipt> {
+        let chat = &self.chats[self.index()?];
+        let posts = self.posts.as_ref()?;
+        let incoming = |p: &&Post| !p.out && p.id > chat.read_until;
+        let max_id = posts[self.bottom..end]
+            .iter()
+            .find(incoming)
+            .map_or(0, |p| p.id);
+        if max_id == 0 && !chat.info.marked {
+            return None;
+        }
+        let remaining = if max_id == 0 {
+            chat.unread
+        } else if self.load == Load::Latest {
+            posts[..self.bottom].iter().filter(incoming).count() as i32
+        } else {
+            (chat.unread - posts[self.bottom..].iter().filter(incoming).count() as i32).max(0)
+        };
+        Some(Receipt {
+            peer: chat.peer,
+            max_id,
+            remaining,
+            marked: chat.info.marked,
+        })
+    }
+
+    fn confirm_read(&mut self, receipt: Receipt) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.peer.id == receipt.peer.id) else {
+            return;
+        };
+        let was_unread = chat.unread();
+        if receipt.max_id > chat.read_until {
+            chat.read_until = receipt.max_id;
+            chat.unread = receipt.remaining;
+        }
+        if receipt.marked {
+            chat.info.marked = false;
+        }
+        if was_unread != chat.unread() {
+            self.update_folders();
+        }
+    }
+
     fn apply_history(&mut self, mut batch: Batch) {
         let Some(i) = self.index() else { return };
         let chat = &mut self.chats[i];
@@ -472,14 +560,22 @@ impl App {
             }
         }
     }
-    fn append_chats(&mut self, more: Vec<Chat>) {
+    fn update_folders(&mut self) {
+        let current = self.index();
         let selected_folder = if self.focus == Focus::Search && self.picker.folders {
             self.picker.current().map(|hit| self.folders[hit.index].id)
         } else {
             None
         };
-        self.chats.extend(more);
         self.rebuild_folders(None);
+        // A read filter may drop the open chat. Keep its history and draft paired with it.
+        if let Some(i) = current
+            && self.index() != current
+        {
+            self.folder = 0;
+            self.folders[0].row = i;
+            self.first = 0;
+        }
         if self.focus == Focus::Search {
             let old = self.picker.current().map(|hit| hit.index);
             self.picker.update(&self.chats, &self.folders);
@@ -736,6 +832,8 @@ impl App {
         let mut task: Option<tokio::task::JoinHandle<Result<Batch>>> = None;
         let mut next = Instant::now();
         let mut native = false;
+        let mut reading: Option<tokio::task::JoinHandle<Result<Receipt>>> = None;
+        let mut retry = Instant::now();
         'draw: loop {
             if native {
                 photo::clear_kitty()?;
@@ -746,10 +844,32 @@ impl App {
             if let (Some(image), Some(size)) = (&self.image, size) {
                 photo::kitty(&mut io::stdout().lock(), image, size)?;
             }
+            if reading.is_none()
+                && Instant::now() >= retry
+                && let Some(receipt) = self.receipt.take()
+            {
+                let client = client.clone();
+                reading = Some(tokio::spawn(async move {
+                    timeout(Duration::from_secs(30), receipt.send(client)).await?
+                }));
+            }
             while !event::poll(Duration::from_millis(50))? {
+                if reading.as_ref().is_some_and(|job| job.is_finished()) {
+                    match reading.take().unwrap().await? {
+                        Ok(receipt) => self.confirm_read(receipt),
+                        Err(e) => {
+                            self.status = format!("Ошибка отметки прочтения · {e}");
+                            retry = Instant::now() + Duration::from_secs(10);
+                        }
+                    }
+                    continue 'draw;
+                }
                 if self.more.as_ref().is_some_and(|job| job.is_finished()) {
                     match self.more.take().unwrap().await? {
-                        Ok(more) if !more.is_empty() => self.append_chats(more),
+                        Ok(more) if !more.is_empty() => {
+                            self.chats.extend(more);
+                            self.update_folders();
+                        }
                         Err(e) => self.status = format!("Не все чаты загружены · {e}"),
                         _ => {}
                     }

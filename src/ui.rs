@@ -131,6 +131,7 @@ impl App {
         self.draw_frame(f, false)
     }
     pub fn draw_frame(&mut self, f: &mut Frame, native: bool) {
+        self.receipt = None;
         let area = f.area();
         fill(f, area, BASE);
         if area.height < 5 || area.width < 16 {
@@ -553,6 +554,9 @@ impl App {
             if idx >= selected && used >= usize::from(body.height) {
                 break;
             }
+        }
+        if focused {
+            self.receipt = self.visible_receipt(self.bottom + cards.len());
         }
         let mut y = body.bottom();
         for (offset, (mut msg, w, h)) in cards.into_iter().enumerate() {
@@ -1090,7 +1094,7 @@ mod tests {
         app.picker.open(app.focus, false, &app.chats, &app.folders);
         app.focus = Focus::Search;
         app.picker.query.insert("Поток 123");
-        let more = (6..=125)
+        let more: Vec<_> = (6..=125)
             .map(|id| {
                 let mut chat = fixture().chats.pop().unwrap();
                 chat.peer.id = PeerId::user(id).unwrap();
@@ -1098,9 +1102,49 @@ mod tests {
                 chat
             })
             .collect();
-        app.append_chats(more);
+        app.chats.extend(more);
+        app.update_folders();
         assert_eq!(app.folders[0].rows.len(), 125);
         assert_eq!(app.picker.current().unwrap().index, 122);
+    }
+
+    #[test]
+    fn read_only_open_history_and_keep_chat_after_filter_change() {
+        let mut app = fixture();
+        app.chats[0].unread = 2;
+        app.chats[0].info.marked = true;
+        app.rebuild_folders(None);
+        app.folder = app.folders.iter().position(|f| f.id == -1).unwrap();
+        app.folders[app.folder].row = 0;
+        app.apply_history(crate::Batch {
+            posts: vec![
+                Post {
+                    id: 3,
+                    ..post("Анна", "Три")
+                },
+                Post {
+                    id: 2,
+                    ..post("Вы", "Два")
+                },
+                post("Анна", "Один"),
+            ],
+            more: false,
+        });
+        app.focus = Focus::Chats;
+        render(&mut app, 120, 30);
+        assert!(app.receipt.is_none());
+        app.focus = Focus::History;
+        render(&mut app, 120, 30);
+        let receipt = app.receipt.take().unwrap();
+        assert_eq!(receipt.max_id, 3);
+        assert_eq!(app.chats[0].unread, 2);
+        app.confirm_read(receipt);
+        assert_eq!(app.index(), Some(0));
+        assert_eq!(app.folders[0].unread, 1);
+        assert_eq!(app.folders.iter().find(|f| f.id == -1).unwrap().rows, [1]);
+        assert!(!app.chats[0].unread());
+        assert!(render(&mut app, 120, 30).contains("Непрочитанные"));
+        assert!(app.receipt.is_none());
     }
 
     #[tokio::test]
@@ -1152,6 +1196,11 @@ mod tests {
         assert_eq!(app.selected, 49);
         let screen = render(&mut app, 40, 15);
         assert!(screen.contains("Непрочитанные") && screen.contains("Текст 101"));
+        let receipt = app.receipt.take().unwrap();
+        let through = receipt.max_id;
+        assert!((101..150).contains(&through));
+        app.confirm_read(receipt);
+        assert_eq!(app.chats[0].unread, 175 - through);
         app.selected = 0;
         app.apply_history(Batch {
             posts: page(151..=175),
