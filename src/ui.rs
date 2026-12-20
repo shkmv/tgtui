@@ -1,0 +1,1107 @@
+use super::{App, Draft, Focus, Post, clean, photo};
+use ratatui::{
+    prelude::*,
+    widgets::{Block, Paragraph, Wrap},
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub const SPLIT: u16 = 78;
+const BASE: Color = Color::Rgb(16, 25, 34);
+const PANEL: Color = Color::Rgb(23, 37, 49);
+const OUT: Color = Color::Rgb(28, 61, 79);
+const ACTIVE: Color = Color::Rgb(37, 77, 103);
+const BLUE: Color = Color::Rgb(112, 201, 255);
+const AMBER: Color = Color::Rgb(255, 191, 105);
+const MINT: Color = Color::Rgb(120, 229, 193);
+const TEXT: Color = Color::Rgb(228, 238, 247);
+const DIM: Color = Color::Rgb(160, 182, 200);
+
+fn fill(f: &mut Frame, r: Rect, bg: Color) {
+    f.render_widget(Block::new().fg(TEXT).bg(bg), r)
+}
+fn pad(r: Rect, n: u16) -> Rect {
+    r.inner(Margin::new(n, 0))
+}
+fn row(r: Rect, y: u16) -> Rect {
+    Rect::new(r.x, r.y + y, r.width, 1)
+}
+fn center(f: &mut Frame, r: Rect, s: &str) {
+    if !r.is_empty() {
+        f.render_widget(Line::from(s).centered().fg(DIM), row(r, r.height / 2))
+    }
+}
+
+fn date(t: jiff::Timestamp, today: jiff::civil::Date) -> String {
+    let local = t.to_zoned(jiff::tz::TimeZone::system());
+    local
+        .strftime(if local.date() == today {
+            "%H:%M"
+        } else {
+            "%d.%m"
+        })
+        .to_string()
+}
+
+impl App {
+    pub fn draw(&mut self, f: &mut Frame) {
+        self.draw_frame(f, false)
+    }
+    pub fn draw_frame(&mut self, f: &mut Frame, native: bool) {
+        let area = f.area();
+        fill(f, area, BASE);
+        if area.height < 5 || area.width < 16 {
+            return center(f, area, "Увеличьте окно");
+        }
+        let [main, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        let list = self.focus == Focus::Chats;
+        let wide = area.width >= SPLIT;
+        if let Some(image) = &self.image {
+            if !native {
+                photo::draw(f, main, image);
+            }
+        } else if self.focus == Focus::Search {
+            self.draw_picker(f, main);
+        } else {
+            let [side, thread] = Layout::horizontal([
+                Constraint::Length(if wide {
+                    (area.width / 3).clamp(28, 42)
+                } else if list {
+                    area.width
+                } else {
+                    0
+                }),
+                Constraint::Min(0),
+            ])
+            .areas(main);
+            if !side.is_empty() {
+                self.sidebar(f, side, list)
+            }
+            if !thread.is_empty() {
+                self.thread(f, thread)
+            }
+        }
+        let (mode, color) = if self.image.is_some() {
+            (" PHOTO ", BLUE)
+        } else if self.pending_g {
+            (" g… ", BLUE)
+        } else {
+            match self.focus {
+                Focus::Write => (" INSERT ", MINT),
+                Focus::Search if self.picker.folders => (" FOLDERS ", MINT),
+                Focus::Search => (" SEARCH ", Color::Yellow),
+                _ => (" NORMAL ", BLUE),
+            }
+        };
+        let [label, footer] = Layout::horizontal([
+            Constraint::Length(mode.chars().count() as u16),
+            Constraint::Min(0),
+        ])
+        .areas(footer);
+        f.render_widget(mode.fg(BASE).bg(color).bold(), label);
+        let help = if self.image.is_some() {
+            "Esc закрыть фото"
+        } else {
+            match self.focus {
+                Focus::Chats => "f папки   [/] листать   j/k чаты   l открыть   / поиск   q выход",
+                Focus::Search => "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
+                Focus::History
+                    if self
+                        .posts
+                        .as_ref()
+                        .and_then(|p| p.get(self.selected))
+                        .is_some_and(|p| p.photo.is_some()) =>
+                {
+                    "Enter фото   i ввод   j/k история   h чаты   u непрочитанные"
+                }
+                Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
+                    "u непрочитанные   G вниз   j/k история   i ввод   h чаты"
+                }
+                Focus::History => "i ввод   j/k история   h чаты   f папки   / поиск   r обновить",
+                Focus::Write => "Enter отправить   Esc свернуть   Tab чаты",
+            }
+        };
+        if !self.status.is_empty() {
+            f.render_widget(clean(&self.status).yellow(), pad(footer, 1))
+        } else {
+            let hints = help
+                .split("   ")
+                .flat_map(|s| {
+                    let (key, action) = s.split_once(' ').unwrap();
+                    [key.fg(BLUE).bold(), format!(" {action}   ").fg(DIM)]
+                })
+                .collect::<Vec<_>>();
+            f.render_widget(Line::from(hints), pad(footer, 1));
+        }
+    }
+
+    fn draw_picker(&self, f: &mut Frame, area: Rect) {
+        let picker = &self.picker;
+        let wide = area.width >= 70;
+        let popup = area.inner(Margin::new(
+            if wide {
+                (area.width / 12).max(area.width.saturating_sub(122) / 2)
+            } else {
+                0
+            },
+            area.height.saturating_sub(8) / 8,
+        ));
+        let [left, preview] = Layout::horizontal([
+            Constraint::Percentage(if wide { 52 } else { 100 }),
+            Constraint::Min(0),
+        ])
+        .areas(popup);
+        let total = if picker.folders {
+            self.folders.len()
+        } else {
+            self.chats.len()
+        };
+        let count = format!(
+            " {} / {}{} ",
+            picker.hits.len(),
+            total,
+            if self.more.is_some() { "…" } else { "" }
+        );
+        let border = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(BLUE)
+            .bg(PANEL)
+            .title(
+                if picker.folders {
+                    " Папки "
+                } else {
+                    " Поиск чатов "
+                }
+                .bold()
+                .fg(BLUE),
+            )
+            .title_bottom(Line::from(count).right_aligned().fg(DIM));
+        let inner = border.inner(left);
+        f.render_widget(border, left);
+        let prompt = row(inner, 0);
+        fill(f, prompt, OUT);
+        f.render_widget(" ❯ ".fg(BLUE), prompt);
+        let field = pad(prompt, 3);
+        let draft = &picker.query;
+        let mut start = draft.cursor;
+        let mut x = 0;
+        for (i, g) in draft.text[..draft.cursor].grapheme_indices(true).rev() {
+            let width = Span::raw(g).width() as u16;
+            if x + width >= field.width {
+                break;
+            }
+            start = i;
+            x += width;
+        }
+        f.render_widget(&draft.text[start..], field);
+        f.set_cursor_position((field.x + x, field.y));
+        let gap = if inner.height > 5 { 2 } else { 1 };
+        let rows = usize::from(inner.height - gap);
+        if picker.hits.is_empty() {
+            f.render_widget(" Нет совпадений".fg(DIM), row(inner, gap));
+            return;
+        }
+        let start = picker
+            .selected
+            .saturating_sub(rows / 2)
+            .min(picker.hits.len().saturating_sub(rows));
+        for (n, hit) in picker.hits.iter().skip(start).take(rows).enumerate() {
+            let (title, unread) = if picker.folders {
+                let folder = &self.folders[hit.index];
+                (&folder.title, folder.unread)
+            } else {
+                let chat = &self.chats[hit.index];
+                (&chat.title, chat.unread.max(0) as usize)
+            };
+            let line = row(inner, gap + n as u16);
+            let active = start + n == picker.selected;
+            if active {
+                fill(f, line, ACTIVE)
+            }
+            let mut spans = vec![if active {
+                " › ".fg(BLUE).bold()
+            } else {
+                "   ".into()
+            }];
+            spans.extend(title.graphemes(true).enumerate().map(|(i, g)| {
+                if hit.positions.binary_search(&(i as u32)).is_ok() {
+                    g.fg(MINT).bold()
+                } else {
+                    g.fg(TEXT)
+                }
+            }));
+            if picker.folders && hit.index == self.folder {
+                spans.push(" ✓".fg(MINT))
+            }
+            if unread > 0 {
+                spans.push(format!("  {unread}").fg(BLUE))
+            }
+            f.render_widget(Line::from(spans), line);
+        }
+        if !wide {
+            return;
+        }
+        let index = picker.current().unwrap().index;
+        let border = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(DIM)
+            .title(
+                if picker.folders {
+                    " Чаты "
+                } else {
+                    " Последнее сообщение "
+                }
+                .fg(DIM),
+            );
+        let content = pad(border.inner(preview), 1);
+        f.render_widget(border, preview);
+        if picker.folders {
+            let folder = &self.folders[index];
+            f.render_widget(
+                format!("{} чатов · {} непрочит.", folder.rows.len(), folder.unread).fg(BLUE),
+                row(content, 0),
+            );
+            for (line, &i) in content.rows().skip(2).zip(&folder.rows) {
+                let chat = &self.chats[i];
+                f.render_widget(
+                    Line::from(vec![
+                        if chat.unread() { "● " } else { "  " }.fg(BLUE),
+                        chat.title.as_str().into(),
+                    ]),
+                    line,
+                );
+            }
+            return;
+        }
+        let chat = &self.chats[index];
+        f.render_widget(chat.title.as_str().bold().fg(BLUE), row(content, 0));
+        if content.height < 3 {
+            return;
+        }
+        let Some(post) = &chat.last else {
+            return center(f, content, "Нет сообщений");
+        };
+        let stamp = date(post.date, jiff::Zoned::now().date());
+        let meta = if post.sender == chat.title || post.sender.is_empty() {
+            stamp
+        } else {
+            format!("{}  {stamp}", post.sender)
+        };
+        f.render_widget(meta.fg(DIM), row(content, 1));
+        let mut lines = Vec::new();
+        post_lines(post, &mut lines, content.width, 8.min(content.height - 2));
+        let body = Rect::new(content.x, content.y + 2, content.width, content.height - 2);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    }
+
+    fn sidebar(&mut self, f: &mut Frame, r: Rect, focused: bool) {
+        fill(f, r, PANEL);
+        let folder = &self.folders[self.folder];
+        let header = pad(row(r, 1), 1);
+        let count = format!(
+            " {}{}",
+            folder.rows.len(),
+            if self.more.is_some() { "…" } else { "" }
+        );
+        let [title, total] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(count.chars().count() as u16),
+        ])
+        .areas(header);
+        f.render_widget(
+            Line::from(vec![
+                "f ".fg(MINT),
+                folder
+                    .title
+                    .as_str()
+                    .bold()
+                    .fg(if focused { BLUE } else { TEXT }),
+            ]),
+            title,
+        );
+        f.render_widget(count.fg(DIM), total);
+        if folder.rows.is_empty() {
+            return center(f, r, "Нет чатов");
+        }
+        let height = if r.height >= 18 { 3 } else { 2 };
+        let count = ((r.height - 3) / height).max(1) as usize;
+        self.first = self
+            .first
+            .min(folder.row)
+            .max((folder.row + 1).saturating_sub(count))
+            .min(folder.rows.len().saturating_sub(count));
+        let today = jiff::Zoned::now().date();
+        for (offset, &i) in folder.rows.iter().skip(self.first).take(count).enumerate() {
+            let chat = &self.chats[i];
+            let item = Rect::new(
+                r.x,
+                r.y + 3 + offset as u16 * height,
+                r.width,
+                2.min(r.height - 3),
+            );
+            let active = self.first + offset == folder.row;
+            if active {
+                fill(f, item, ACTIVE);
+                for line in item.rows() {
+                    f.render_widget("▎".fg(if focused { BLUE } else { DIM }), line)
+                }
+            }
+            let muted = if active { TEXT } else { DIM };
+            let time = chat
+                .last
+                .as_ref()
+                .map(|p| date(p.date, today))
+                .unwrap_or_default();
+            let top = pad(row(item, 0), 2);
+            let [title, stamp] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(top);
+            f.render_widget(chat.title.as_str().bold(), title);
+            f.render_widget(Line::from(time).right_aligned().fg(muted), stamp);
+            if item.height < 2 {
+                continue;
+            }
+            let badge = if chat.unread > 0 {
+                format!(" {} ", chat.unread)
+            } else if chat.info.marked {
+                " ● ".into()
+            } else {
+                String::new()
+            };
+            let [preview, badge_area] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(badge.len() as u16)])
+                    .areas(pad(row(item, 1), 2));
+            if !badge.is_empty() {
+                f.render_widget(badge.fg(BASE).bg(BLUE).bold(), badge_area)
+            }
+            if !chat.draft.text.is_empty() {
+                f.render_widget(
+                    Line::from(vec![
+                        "Черновик  ".yellow(),
+                        clean(&chat.draft.text).fg(muted),
+                    ]),
+                    preview,
+                )
+            } else if let Some(post) = &chat.last {
+                f.render_widget(
+                    Line::from(vec![
+                        if post.out { "Вы  " } else { "" }.fg(MINT),
+                        if post.forward.is_some() { "↪ " } else { "" }.fg(AMBER),
+                        clean(&post.text).fg(muted),
+                    ]),
+                    preview,
+                )
+            }
+        }
+    }
+
+    fn thread(&mut self, f: &mut Frame, r: Rect) {
+        let Some(i) = self.index() else {
+            return center(f, r, "Выберите чат");
+        };
+        let chat = &self.chats[i];
+        let focused = matches!(self.focus, Focus::History | Focus::Write);
+        let writing = self.focus == Focus::Write;
+        let (lines, x, y) = draft_lines(&chat.draft, r.width - 10);
+        let rows = if writing {
+            lines.len().min(4) as u16
+        } else {
+            1
+        };
+        let [head, body, input] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(if r.height < 10 { 1 } else { rows + 2 }),
+        ])
+        .areas(r);
+        f.render_widget(
+            chat.title
+                .as_str()
+                .bold()
+                .fg(if focused { BLUE } else { TEXT }),
+            pad(row(head, 1), 2),
+        );
+        let field = pad(input, 2).inner(Margin::new(0, if input.height > 2 { 1 } else { 0 }));
+        fill(f, field, if writing { ACTIVE } else { PANEL });
+        f.render_widget(" ›".fg(BLUE), field);
+        let text = pad(field, 3);
+        if !writing && chat.draft.text.is_empty() {
+            f.render_widget("Написать сообщение…".fg(DIM), text);
+        } else {
+            let offset = (y + 1).saturating_sub(usize::from(text.height));
+            let visible = lines
+                .into_iter()
+                .skip(offset)
+                .take(usize::from(text.height))
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(visible), text);
+            if writing && !text.is_empty() {
+                f.set_cursor_position((text.x + x, text.y + (y - offset) as u16))
+            }
+        }
+        let Some(posts) = &self.posts else {
+            return center(f, body, "Загрузка…");
+        };
+        if posts.is_empty() {
+            return center(f, body, "Напишите первое сообщение");
+        }
+        if body.is_empty() {
+            return;
+        }
+        let body = pad(body, 1);
+        let today = jiff::Zoned::now().date();
+        let selected = self.selected;
+        self.bottom = self.bottom.min(selected);
+        let mut used = 0usize;
+        let mut cards = Vec::new();
+        for (idx, post) in posts.iter().enumerate().skip(self.bottom) {
+            let (msg, w, h) = bubble(post, body.width, today);
+            cards.push((msg, w, h));
+            used += usize::from(h) + 1;
+            if idx == selected {
+                let room = usize::from(body.height) + usize::from(Some(post.id) != self.unread_id);
+                while used > room && self.bottom < selected {
+                    used -= usize::from(cards.remove(0).2) + 1;
+                    self.bottom += 1;
+                }
+            }
+            if idx >= selected && used >= usize::from(body.height) {
+                break;
+            }
+        }
+        let mut y = body.bottom();
+        for (offset, (mut msg, w, h)) in cards.into_iter().enumerate() {
+            if y <= body.y {
+                break;
+            }
+            let idx = self.bottom + offset;
+            let out = posts[idx].out;
+            let divider = Some(posts[idx].id) == self.unread_id;
+            let reserve = u16::from(divider && idx == selected && y - body.y > 1);
+            let rows = h.min(y - body.y - reserve);
+            y -= rows;
+            let x = if out {
+                body.right() - w - 1
+            } else {
+                body.x + 1
+            };
+            let rect = Rect::new(x, y, w, rows);
+            fill(f, rect, if out { OUT } else { PANEL });
+            let framed = posts[idx].forward.is_some() && rows >= 3;
+            let overflow = if posts[idx].forward.is_some() && !framed {
+                h.saturating_sub(rows + 2)
+            } else {
+                h - rows
+            };
+            if idx == selected {
+                self.scroll = self.scroll.min(overflow);
+                msg = msg.scroll((self.scroll, 0));
+                if self.focus == Focus::History {
+                    for line in rect.rows() {
+                        f.render_widget(
+                            if out { "▐" } else { "▌" }.fg(BLUE),
+                            Rect::new(if out { rect.right() } else { x - 1 }, line.y, 1, 1),
+                        )
+                    }
+                }
+            } else if rows < h {
+                msg = msg.scroll((overflow, 0))
+            }
+            if framed {
+                let border = Block::bordered()
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(AMBER);
+                f.render_widget(msg.block(border), rect);
+            } else {
+                f.render_widget(msg, pad(rect, 1));
+            }
+            if divider && y > body.y {
+                let label = if body.width >= 20 {
+                    " Непрочитанные "
+                } else {
+                    " Новые "
+                };
+                let area = Rect::new(body.x, y - 1, body.width, 1);
+                f.render_widget("─".repeat(body.width.into()).fg(BLUE), area);
+                f.render_widget(Line::from(label).centered().bold().fg(BLUE).bg(BASE), area);
+            }
+            y = y.saturating_sub(1);
+        }
+    }
+}
+
+fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height: u16) {
+    if let Some(label) = &post.forward {
+        lines.push(Line::from(label.as_str()).fg(AMBER).bold());
+    }
+    if let Some(preview) = &post.preview {
+        lines.extend(photo::lines(preview, width.min(38), height));
+        let caption = post.text.strip_prefix("▧ Фото  ").unwrap_or(&post.text);
+        if !caption.is_empty() {
+            lines.extend(caption.split('\n').map(Line::from))
+        }
+    } else {
+        lines.extend(post.text.split('\n').map(Line::from));
+    }
+    if !post.reactions.is_empty() {
+        let spans = post
+            .reactions
+            .iter()
+            .flat_map(|r| {
+                let badge = format!(" {}\u{a0}{} ", r.emoji, r.count);
+                let chip = if r.mine {
+                    badge.fg(BASE).bg(MINT).bold()
+                } else {
+                    badge.fg(TEXT).bg(ACTIVE)
+                };
+                [chip, " ".into()]
+            })
+            .collect::<Vec<_>>();
+        lines.push(Line::from(spans));
+    }
+}
+
+fn bubble(post: &Post, width: u16, today: jiff::civil::Date) -> (Paragraph<'_>, u16, u16) {
+    let local = post.date.to_zoned(jiff::tz::TimeZone::system());
+    let stamp = local
+        .strftime(if local.date() == today {
+            "%H:%M"
+        } else {
+            "%d.%m %H:%M"
+        })
+        .to_string();
+    let mut lines = vec![Line::from(vec![
+        post.sender
+            .as_str()
+            .bold()
+            .fg(if post.out { MINT } else { BLUE }),
+        format!("  {stamp}").fg(DIM),
+    ])];
+    let max = (width.saturating_mul(4) / 5).clamp(10, 76).min(width - 4);
+    post_lines(post, &mut lines, max, 9);
+    let w = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .min(max.into()) as u16;
+    let msg = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let h = msg.line_count(w) as u16 + if post.forward.is_some() { 2 } else { 0 };
+    (msg, w + 2, h)
+}
+
+fn draft_lines(draft: &Draft, width: u16) -> (Vec<Line<'_>>, u16, usize) {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut x = 0;
+    let mut cursor = None;
+    for (i, g) in draft.text.grapheme_indices(true) {
+        let w = Span::raw(g).width() as u16;
+        if g != "\n" && x + w > width {
+            lines.push(Line::from(&draft.text[start..i]));
+            start = i;
+            x = 0;
+        }
+        if i == draft.cursor {
+            cursor = Some((x.min(width - 1), lines.len()))
+        }
+        if g == "\n" {
+            lines.push(Line::from(&draft.text[start..i]));
+            start = i + 1;
+            x = 0;
+        } else {
+            x += w
+        }
+    }
+    lines.push(Line::from(&draft.text[start..]));
+    if x == width && cursor.is_none() {
+        lines.push(Line::default());
+        x = 0;
+    }
+    let (x, y) = cursor.unwrap_or((x, lines.len() - 1));
+    (lines, x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Chat;
+    use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+    use ratatui::backend::TestBackend;
+
+    fn post(sender: &str, text: &str) -> Post {
+        Post {
+            id: 1,
+            sender: sender.into(),
+            text: text.into(),
+            out: sender == "Вы",
+            date: jiff::Timestamp::now(),
+            forward: None,
+            reactions: Vec::new(),
+            photo: None,
+            preview: None,
+        }
+    }
+
+    fn fixture() -> App {
+        let mut app = App::default();
+        for (i, (title, text)) in [
+            ("Анна Зорина", "Тогда до встречи!"),
+            ("Скалолазание", "Кто идёт в субботу?"),
+            ("Дима", "▧ Фото"),
+            ("Книжный клуб", "Обсудим в четверг"),
+            ("Избранное", "Список покупок"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.chats.push(Chat {
+                info: crate::folders::Info {
+                    kind: if i == 1 || i == 3 {
+                        crate::folders::Kind::Group
+                    } else {
+                        crate::folders::Kind::Private
+                    },
+                    pinned: false,
+                    saved: false,
+                    marked: false,
+                    archived: false,
+                    muted: false,
+                },
+                peer: PeerRef {
+                    id: PeerId::user(i as i64 + 1).unwrap(),
+                    auth: PeerAuth::from_hash(0),
+                },
+                title: title.into(),
+                read_until: 0,
+                unread: if i == 1 { 12 } else { 0 },
+                last: Some(post(title, text)),
+                draft: Draft::default(),
+            })
+        }
+        app.folders = crate::folders::build(&app.chats, &[]);
+        app.posts = Some(vec![
+            post("Анна", "Тогда до встречи!"),
+            post("Вы", "Да, буду к семи. Захвачу камеру."),
+            post(
+                "Анна",
+                "Поедем сегодня на набережную? Там открылась новая выставка.",
+            ),
+            post("Вы", "Привет!"),
+        ]);
+        app.focus = Focus::History;
+        app
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend()
+            .buffer()
+            .content
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn layout_and_navigation() {
+        let mut app = fixture();
+        app.navigate(crate::K::Up);
+        let wide = render(&mut app, 96, 22);
+
+        assert!(
+            wide.contains("Скалолазание")
+                && wide.contains("Захвачу камеру")
+                && wide.contains("Тогда до встречи")
+        );
+        let narrow = render(&mut app, 36, 14);
+
+        assert!(!narrow.contains("Скалолазание") && narrow.contains("Тогда до встречи"));
+        app.image = Some(image::DynamicImage::new_rgb8(3, 7));
+        assert!(render(&mut app, 24, 5).contains("▀"));
+    }
+
+    #[test]
+    fn long_text_and_draft() {
+        let mut app = fixture();
+        app.posts.as_mut().unwrap()[0].text = "строка\n".repeat(40) + "конец";
+        app.scroll = 100;
+        assert!(render(&mut app, 38, 15).contains("конец"));
+        app.focus = Focus::Write;
+        app.chats[0].draft.insert("Привет\nМир!");
+        let screen = render(&mut app, 38, 15);
+        assert!(screen.contains("Привет") && screen.contains("Мир!"));
+        assert_eq!(draft_lines(&app.chats[0].draft, 6).1, 4);
+    }
+
+    #[test]
+    fn telegram_photo_inline() {
+        use grammers_client::{
+            media::{Media, Photo},
+            tl::types::{Photo as RawPhoto, PhotoCachedSize},
+        };
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 15)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let size = PhotoCachedSize {
+            r#type: "s".into(),
+            w: 30,
+            h: 15,
+            bytes: bytes.into_inner(),
+        };
+        let mut photo = Photo::from_raw(
+            RawPhoto {
+                id: 1,
+                has_stickers: false,
+                access_hash: 0,
+                file_reference: vec![],
+                date: 0,
+                sizes: vec![size.into()],
+                video_sizes: None,
+                dc_id: 1,
+            }
+            .into(),
+        );
+        let mut app = fixture();
+        let post = &mut app.posts.as_mut().unwrap()[0];
+        post.preview = photo::preview(&Media::Photo(photo.clone()));
+        post.text = "▧ Фото  Подпись".into();
+        let screen = render(&mut app, 90, 26);
+        assert!(screen.contains("▀▀▀") && screen.contains("Подпись"));
+        photo.raw.spoiler = true;
+        assert!(photo::preview(&Media::Photo(photo)).is_none());
+    }
+
+    #[tokio::test]
+    async fn forwarded_message_with_reactions() {
+        use grammers_client::{
+            message::Message,
+            tl::{enums, types},
+        };
+        let mut app = fixture();
+        let mut m = Message::from_raw_short_updates(
+            &test_client(),
+            types::UpdateShortSentMessage {
+                out: true,
+                id: 10,
+                pts: 0,
+                pts_count: 0,
+                date: 0,
+                media: None,
+                entities: None,
+                ttl_period: None,
+            },
+            "Начало в семь".into(),
+            app.chats[0].peer,
+        );
+        let enums::Message::Message(raw) = &mut m.raw else {
+            unreachable!()
+        };
+        raw.fwd_from = Some(
+            types::MessageFwdHeader {
+                imported: false,
+                saved_out: false,
+                from_id: None,
+                from_name: Some("Аня".into()),
+                date: 0,
+                channel_post: None,
+                post_author: None,
+                saved_from_peer: None,
+                saved_from_msg_id: None,
+                saved_from_id: None,
+                saved_from_name: None,
+                saved_date: None,
+                psa_type: None,
+            }
+            .into(),
+        );
+        raw.reactions = Some(
+            types::MessageReactions {
+                min: false,
+                can_see_list: false,
+                reactions_as_tags: false,
+                results: vec![
+                    types::ReactionCount {
+                        chosen_order: Some(0),
+                        reaction: types::ReactionEmoji {
+                            emoticon: "🔥".into(),
+                        }
+                        .into(),
+                        count: 12,
+                    }
+                    .into(),
+                    types::ReactionCount {
+                        chosen_order: None,
+                        reaction: enums::Reaction::Paid,
+                        count: 2,
+                    }
+                    .into(),
+                ],
+                recent_reactions: None,
+                top_reactors: None,
+            }
+            .into(),
+        );
+        let post = Post::from(m.clone());
+        assert_eq!(post.sender, "Вы");
+        assert!(post.reactions[0].mine && !post.reactions[1].mine);
+        app.posts = Some(vec![post]);
+        let mut terminal = Terminal::new(TestBackend::new(52, 16)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells.iter().any(|c| c.symbol() == "╭" && c.fg == AMBER));
+        assert!(cells.iter().any(|c| c.symbol() == "🔥" && c.bg == MINT));
+        let screen = render(&mut app, 52, 16);
+        for part in [
+            "╭",
+            "Переслано · Аня",
+            "Начало в семь",
+            "🔥",
+            "12",
+            "⭐",
+            "╯",
+        ] {
+            assert!(screen.contains(part), "{part}")
+        }
+        let enums::Message::Message(raw) = &mut m.raw else {
+            unreachable!()
+        };
+        let Some(enums::MessageFwdHeader::Header(header)) = &mut raw.fwd_from else {
+            unreachable!()
+        };
+        app.scroll = 99;
+        assert!(render(&mut app, 28, 12).contains("🔥"));
+        header.from_name = None;
+        assert_eq!(Post::from(m).forward.as_deref(), Some("↪ Переслано"));
+    }
+
+    #[tokio::test]
+    async fn folder_picker_and_global_search() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.chats[3].draft.insert("текст");
+        app.key(&client, K::Char('f')).await.unwrap();
+        let screen = render(&mut app, 90, 15);
+        assert!(screen.contains("Непрочитанные") && screen.contains("FOLDERS"));
+        for c in "грп".chars() {
+            app.key(&client, K::Char(c)).await.unwrap()
+        }
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.folders[app.folder].title, "Группы");
+        assert_eq!(app.index(), Some(1));
+        app.navigate(K::Down);
+        assert_eq!(app.index(), Some(3));
+        app.key(&client, K::Char(']')).await.unwrap();
+        assert_eq!(app.folder, 0);
+        app.key(&client, K::Char('[')).await.unwrap();
+        assert_eq!(app.index(), Some(3));
+        assert!(render(&mut app, 36, 12).contains("Черновик"));
+        app.key(&client, K::Char('/')).await.unwrap();
+        for c in "дима".chars() {
+            app.key(&client, K::Char(c)).await.unwrap()
+        }
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!((app.folder, app.index()), (0, Some(2)));
+    }
+
+    #[test]
+    fn telegram_filter_and_reload() {
+        use crate::tl::types::{DialogFilter, TextWithEntities};
+        let mut app = fixture();
+        app.chats[3].info.archived = true;
+        app.filters = vec![
+            DialogFilter {
+                contacts: false,
+                non_contacts: false,
+                groups: true,
+                broadcasts: false,
+                bots: false,
+                exclude_muted: true,
+                exclude_read: false,
+                exclude_archived: true,
+                title_noanimate: false,
+                id: 9,
+                title: TextWithEntities {
+                    text: "Работа".into(),
+                    entities: vec![],
+                }
+                .into(),
+                emoticon: None,
+                color: None,
+                pinned_peers: vec![app.chats[2].peer.into()],
+                include_peers: vec![app.chats[0].peer.into()],
+                exclude_peers: vec![app.chats[1].peer.into()],
+            }
+            .into(),
+        ];
+        app.rebuild_folders(None);
+        assert_eq!(app.folders[1].rows, vec![2, 0]);
+        app.switch_folder(1);
+        app.navigate(crate::K::Down);
+        app.chats[0].draft.insert("сохранить");
+        let mut chats = fixture().chats;
+        chats.reverse();
+        app.set_chats(chats);
+        let i = app.index().unwrap();
+        assert_eq!(i, 4);
+        assert_eq!(app.chats[i].draft.text, "сохранить");
+        assert_eq!(app.folders[app.folder].title, "Работа");
+    }
+
+    #[test]
+    fn search_across_pages() {
+        let mut app = fixture();
+        app.picker.open(app.focus, false, &app.chats, &app.folders);
+        app.focus = Focus::Search;
+        app.picker.query.insert("Поток 123");
+        let more = (6..=125)
+            .map(|id| {
+                let mut chat = fixture().chats.pop().unwrap();
+                chat.peer.id = PeerId::user(id).unwrap();
+                chat.title = format!("Поток {id}");
+                chat
+            })
+            .collect();
+        app.append_chats(more);
+        assert_eq!(app.folders[0].rows.len(), 125);
+        assert_eq!(app.picker.current().unwrap().index, 122);
+    }
+
+    #[tokio::test]
+    async fn unread_boundary_skips_sent_and_deleted() {
+        use crate::{Batch, K};
+        let mut app = fixture();
+        app.chats[0].unread = 2;
+        app.chats[0].read_until = 20;
+        let mut posts = app.posts.take().unwrap();
+        for (p, id) in posts.iter_mut().zip([34, 31, 27, 23]) {
+            p.id = id
+        }
+        posts.push(Post {
+            id: 20,
+            ..post("Анна", "Старое")
+        });
+        app.apply_history(Batch { posts, more: false });
+        assert_eq!(app.selected, 2);
+        let screen = render(&mut app, 56, 23);
+        assert!(screen.find("Привет!").unwrap() < screen.find("Непрочитанные").unwrap());
+        assert!(screen.find("Непрочитанные").unwrap() < screen.find("Поедем").unwrap());
+        app.navigate(K::End);
+        assert_eq!(app.selected, 0);
+        app.key(&test_client(), K::Char('u')).await.unwrap();
+        assert_eq!(app.selected, 2);
+        assert!(render(&mut app, 30, 12).contains("Непрочитанные"));
+    }
+
+    #[test]
+    fn older_unread_page_keeps_position() {
+        use crate::{Batch, K, Load};
+        let mut app = fixture();
+        app.chats[0].unread = 75;
+        app.chats[0].read_until = 100;
+        let page = |range: std::ops::RangeInclusive<i32>| {
+            range
+                .rev()
+                .map(|id| Post {
+                    id,
+                    ..post("Анна", &format!("Текст {id}"))
+                })
+                .collect()
+        };
+        app.apply_history(Batch {
+            posts: page(101..=150),
+            more: true,
+        });
+        assert!(app.load == Load::After(150));
+        assert_eq!(app.selected, 49);
+        let screen = render(&mut app, 40, 15);
+        assert!(screen.contains("Непрочитанные") && screen.contains("Текст 101"));
+        app.selected = 0;
+        app.apply_history(Batch {
+            posts: page(151..=175),
+            more: false,
+        });
+        let posts = app.posts.as_ref().unwrap();
+        assert_eq!(posts[app.selected].id, 150);
+        app.navigate(K::Down);
+        assert_eq!(app.posts.as_ref().unwrap()[app.selected].id, 151);
+        assert_eq!(app.unread_id, Some(101));
+        assert!(app.load == Load::Latest);
+    }
+
+    fn test_client() -> crate::Client {
+        use crate::{Client, SenderPool};
+        let pool = SenderPool::new(
+            std::sync::Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+        );
+        Client::new(pool.handle)
+    }
+
+    #[tokio::test]
+    async fn normal_and_insert() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        for c in "ggi".chars() {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.selected, 3);
+        assert!(render(&mut app, 80, 24).contains("INSERT"));
+        for c in "jk/ий".chars() {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.chats[0].draft.text, "jk/ий");
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(render(&mut app, 80, 24).contains("NORMAL"));
+        app.key(&client, K::Char('/')).await.unwrap();
+        assert!(render(&mut app, 80, 24).contains("SEARCH"));
+    }
+
+    #[tokio::test]
+    async fn fuzzy_picker() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.selected = 2;
+        app.chats[0].draft.insert("черновик");
+        for c in " КНКЛ".chars() {
+            app.key(&client, K::Char(c)).await.unwrap();
+        }
+        assert_eq!(app.picker.current().unwrap().index, 3);
+        assert_eq!(app.picker.current().unwrap().positions.len(), 4);
+        let screen = render(&mut app, 90, 16);
+        assert!(screen.contains("Обсудим в четверг") && screen.contains("1 / 5"));
+        assert!(render(&mut app, 30, 8).contains("Книжный клуб"));
+        app.key(&client, K::Char('z')).await.unwrap();
+        app.key(&client, K::Enter).await.unwrap();
+        assert!(render(&mut app, 36, 10).contains("Нет совпадений"));
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.focus == Focus::History);
+        assert_eq!((app.folders[app.folder].row, app.selected), (0, 2));
+        assert_eq!(app.chats[0].draft.text, "черновик");
+        app.key(&client, K::Char('/')).await.unwrap();
+        app.key(&client, K::Up).await.unwrap();
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.index(), Some(4));
+        assert!(app.focus == Focus::History);
+    }
+
+    #[test]
+    fn edit_graphemes() {
+        use crate::K;
+        let mut draft = Draft::default();
+        draft.insert("Да👩‍💻!");
+        draft.key(K::Left);
+        draft.key(K::Backspace);
+        draft.key(K::Char('а'));
+        assert_eq!(draft.text, "Даа!");
+        draft.key(K::Delete);
+        assert_eq!(draft.text, "Даа");
+    }
+}
