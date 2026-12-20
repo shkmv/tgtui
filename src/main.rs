@@ -1,6 +1,7 @@
 mod folders;
 mod photo;
 mod picker;
+mod summary;
 mod ui;
 
 use crossterm::{
@@ -29,11 +30,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn data_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(env::var("HOME")?).join(".local/share/tgtui"))
+}
+
 async fn login() -> Result<Client> {
     let id: i32 = env::var("TG_ID")
         .map_err(|_| "Задайте TG_ID из my.telegram.org/apps")?
         .parse()?;
-    let dir = PathBuf::from(env::var("HOME")?).join(".local/share/tgtui");
+    let dir = data_dir()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -847,6 +852,19 @@ impl App {
                 }
                 _ => continue,
             };
+            if matches!(key, K::Char('s' | 'ы'))
+                && matches!(self.focus, Focus::History | Focus::Chats)
+                && self.image.is_none()
+                && let Some(i) = self.index()
+            {
+                self.status = "Открываю личную сводку…".into();
+                terminal.draw(|f| self.draw(f))?;
+                self.status = match summary::open(terminal, &client, &self.chats[i]).await {
+                    Ok(()) => String::new(),
+                    Err(e) => e.to_string(),
+                };
+                continue;
+            }
             let old_load = self.load;
             let sending = self.focus == Focus::Write && key == K::Enter;
             let refresh = self.image.is_none()

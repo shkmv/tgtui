@@ -11,6 +11,7 @@ const PANEL: Color = Color::Rgb(23, 37, 49);
 const OUT: Color = Color::Rgb(28, 61, 79);
 const ACTIVE: Color = Color::Rgb(37, 77, 103);
 const BLUE: Color = Color::Rgb(112, 201, 255);
+const WARNING: Color = Color::Rgb(255, 135, 128);
 const AMBER: Color = Color::Rgb(255, 191, 105);
 const MINT: Color = Color::Rgb(120, 229, 193);
 const TEXT: Color = Color::Rgb(228, 238, 247);
@@ -40,6 +41,89 @@ fn date(t: jiff::Timestamp, today: jiff::civil::Date) -> String {
             "%d.%m"
         })
         .to_string()
+}
+
+pub fn summary_text(content: &str) -> Text<'_> {
+    let mut lines = Vec::new();
+    for (i, raw) in content.lines().enumerate() {
+        if i == 0 && raw.contains("  ·  сообщений ") {
+            lines.push(Line::from(raw).fg(DIM));
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        let item = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let Some((tag, body)) = item.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            lines.push(Line::from(raw));
+            continue;
+        };
+        let (label, color) = match tag {
+            "Риск" => ("▲ Риск", WARNING),
+            "Важно" => ("◆ Важно", AMBER),
+            "Решение" => ("✓ Решение", MINT),
+            "Вопрос" => ("? Вопрос", BLUE),
+            "Инфо" => ("•", DIM),
+            _ => {
+                lines.push(Line::from(raw));
+                continue;
+            }
+        };
+        if lines.last().is_some_and(|l| l.width() > 0) {
+            lines.push(Line::default())
+        }
+        let mut spans = vec![label.fg(color).bold(), "  ".into()];
+        let mut rest = body.trim_start();
+        while let Some((start, mark)) = ["**", "__"]
+            .into_iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, m)))
+            .min_by_key(|&(i, _)| i)
+        {
+            let after = &rest[start + mark.len()..];
+            let Some((phrase, tail)) = after.split_once(mark) else {
+                break;
+            };
+            if phrase.is_empty() {
+                break;
+            }
+            spans.push(rest[..start].into());
+            spans.push(if mark == "**" {
+                phrase.bold()
+            } else {
+                phrase.underlined().fg(BLUE)
+            });
+            rest = tail;
+        }
+        spans.push(rest.into());
+        lines.push(Line::from(spans));
+    }
+    Text::from(lines)
+}
+
+pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll: &mut u16) {
+    let area = f.area();
+    fill(f, area, BASE);
+    let panel = pad(area, area.width.saturating_sub(84) / 2);
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(panel);
+    f.render_widget(
+        Line::from(vec![
+            " Личная сводка  ".fg(BASE).bg(MINT).bold(),
+            format!("  {title}").bold(),
+        ]),
+        header,
+    );
+    let body = pad(body, 1);
+    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
+    *scroll = (*scroll).min(
+        paragraph
+            .line_count(body.width)
+            .saturating_sub(body.height as usize) as u16,
+    );
+    f.render_widget(paragraph.scroll((*scroll, 0)), body);
+    f.render_widget(help.fg(BLUE), pad(footer, 1));
 }
 
 impl App {
@@ -103,7 +187,7 @@ impl App {
             "Esc закрыть фото"
         } else {
             match self.focus {
-                Focus::Chats => "f папки   [/] листать   j/k чаты   l открыть   / поиск   q выход",
+                Focus::Chats => "f папки   / поиск   s сводка   j/k чаты   l открыть   q выход",
                 Focus::Search => "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
                 Focus::History
                     if self
@@ -112,12 +196,14 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some()) =>
                 {
-                    "Enter фото   i ввод   j/k история   h чаты   u непрочитанные"
+                    "Enter фото   i ввод   s сводка   j/k история   h чаты   u непрочитанные"
                 }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
-                    "u непрочитанные   G вниз   j/k история   i ввод   h чаты"
+                    "u непрочитанные   s сводка   G вниз   j/k история   i ввод   h чаты"
                 }
-                Focus::History => "i ввод   j/k история   h чаты   f папки   / поиск   r обновить",
+                Focus::History => {
+                    "i ввод   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
+                }
                 Focus::Write => "Enter отправить   Esc свернуть   Tab чаты",
             }
         };
@@ -627,6 +713,53 @@ mod tests {
     use crate::Chat;
     use grammers_session::types::{PeerAuth, PeerId, PeerRef};
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn summary_markers_and_emphasis() {
+        let sample = "[Риск] **Сервер** недоступен до __18:00__.\n[Важно] Сменить адрес.\n[Решение] Встреча в офисе.\n[Вопрос] Кто придёт?\n[Инфо] Фото в чате.";
+        let mut terminal = Terminal::new(TestBackend::new(36, 16)).unwrap();
+        terminal
+            .draw(|f| summary(f, "Команда", summary_text(sample), "Esc назад", &mut 0))
+            .unwrap();
+        let cells = &terminal.backend().buffer().content;
+        for (symbol, color) in [
+            ("▲", WARNING),
+            ("◆", AMBER),
+            ("✓", MINT),
+            ("?", BLUE),
+            ("•", DIM),
+        ] {
+            assert!(cells.iter().any(|c| c.symbol() == symbol
+                && c.fg == color
+                && c.modifier.contains(Modifier::BOLD)));
+        }
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "С" && c.modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "8" && c.modifier.contains(Modifier::UNDERLINED))
+        );
+        assert!(!cells.iter().any(|c| matches!(c.symbol(), "*" | "_")));
+    }
+
+    #[test]
+    fn summary_preserves_unmarked_and_unclosed_text() {
+        let text =
+            summary_text("Старый текст\n[Другое] Без изменений\n[Важно] **Незакрытый фрагмент");
+        assert_eq!(text.lines[0].to_string(), "Старый текст");
+        assert_eq!(text.lines[1].to_string(), "[Другое] Без изменений");
+        assert!(
+            text.lines
+                .last()
+                .unwrap()
+                .to_string()
+                .ends_with("**Незакрытый фрагмент")
+        );
+    }
 
     fn post(sender: &str, text: &str) -> Post {
         Post {
