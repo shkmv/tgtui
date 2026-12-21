@@ -1,4 +1,4 @@
-use super::{App, Draft, Focus, Post, clean, photo, quote};
+use super::{App, Draft, Focus, Post, REACTIONS, clean, photo, quote};
 use ratatui::{
     prelude::*,
     widgets::{Block, Paragraph, Wrap},
@@ -191,6 +191,7 @@ impl App {
             match self.focus {
                 Focus::Chats => "f папки   / поиск   s сводка   j/k чаты   l открыть   q выход",
                 Focus::Search => "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
+                Focus::History if self.react.is_some() => "←→ реакция   Enter выбрать   Esc отмена",
                 Focus::History
                     if self
                         .posts
@@ -198,13 +199,13 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some()) =>
                 {
-                    "Enter фото   i ввод   R ответить   s сводка   j/k история   h чаты   u непрочитанные"
+                    "Enter фото   i ввод   R ответить   e реакция   s сводка   j/k история   h чаты   u непрочитанные"
                 }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
-                    "u непрочитанные   R ответить   s сводка   G вниз   j/k история   i ввод   h чаты"
+                    "u непрочитанные   R ответить   e реакция   s сводка   G вниз   j/k история   i ввод   h чаты"
                 }
                 Focus::History => {
-                    "i ввод   R ответить   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
+                    "i ввод   R ответить   e реакция   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
                 }
                 Focus::Write
                     if self
@@ -509,9 +510,10 @@ impl App {
             1
         };
         let reply = chat.draft.reply.as_ref().filter(|_| r.height >= 10);
-        let [head, body, replying, input] = Layout::vertical([
+        let [head, body, picking, replying, input] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
+            Constraint::Length(u16::from(self.react.is_some())),
             Constraint::Length(u16::from(reply.is_some())),
             Constraint::Length(if r.height < 10 { 1 } else { rows + 2 }),
         ])
@@ -519,6 +521,43 @@ impl App {
         if let Some((_, preview)) = reply {
             let label = vec!["↩ Ответ · ".fg(BLUE), preview.as_str().fg(DIM)];
             f.render_widget(Line::from(label), pad(replying, 3));
+        }
+        if let Some(react) = &self.react {
+            let remove = if picking.width >= 52 {
+                "✕ убрать"
+            } else {
+                "✕"
+            };
+            let mut chips: Vec<_> = (REACTIONS.iter().chain([&remove]).enumerate())
+                .map(|(k, label)| {
+                    let chip = format!(" {label} ");
+                    if k == react.choice {
+                        chip.fg(BASE).bg(MINT).bold()
+                    } else {
+                        chip.fg(TEXT)
+                    }
+                })
+                .collect();
+            let area = pad(picking, 3);
+            let room = usize::from(area.width);
+            let label = "Реакция ".fg(BLUE);
+            let mut spans = Vec::new();
+            if label.width() + chips.iter().map(Span::width).sum::<usize>() <= room {
+                spans.push(label)
+            }
+            // A narrow pane scrolls the chips so the selected one stays visible.
+            let mut first = 0;
+            while first < react.choice
+                && chips[first..=react.choice]
+                    .iter()
+                    .map(Span::width)
+                    .sum::<usize>()
+                    > room
+            {
+                first += 1
+            }
+            spans.extend(chips.drain(first..));
+            f.render_widget(Line::from(spans), area);
         }
         let mut title = vec![
             chat.title
@@ -1340,6 +1379,171 @@ mod tests {
         posts[1].reply = Some(Some(99));
         let screen = render(&mut app, 96, 30);
         assert!(screen.contains("↩ Анна: Поедем") && screen.contains("↩ Ответ на сообщение"));
+    }
+
+    #[tokio::test]
+    async fn reaction_picker_stays_on_its_message() {
+        use crate::{Batch, K, Load, REACTIONS, Reaction};
+        let client = test_client();
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        let fire = Reaction {
+            emoji: "🔥".into(),
+            custom: None,
+            count: 2,
+            mine: true,
+            paid: false,
+        };
+        app.posts.as_mut().unwrap()[1].reactions = vec![fire];
+        app.selected = 1;
+        let key = app.normal_key(K::Char('у'));
+        app.key(&client, key).await.unwrap();
+        let react = app.react.as_ref().unwrap();
+        assert_eq!((react.msg, react.choice), (3, 2));
+        let screen = render(&mut app, 110, 24);
+        assert!(screen.contains("Реакция") && screen.contains("✕ убрать"));
+        assert!(screen.contains("Enter выбрать") && screen.contains("Esc отмена"));
+        for c in "lllllllllljr".chars() {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.react.as_ref().unwrap().choice, REACTIONS.len());
+        assert!(app.focus == Focus::History && app.load == Load::Open);
+
+        // A refresh with a newer message keeps the picker and selection on message 3.
+        app.load = Load::Latest;
+        let mut posts = app.posts.clone().unwrap();
+        let mut newer = posts[0].clone();
+        newer.id = 5;
+        posts.insert(0, newer);
+        app.apply_history(Batch {
+            posts,
+            more: false,
+            emoji: Default::default(),
+        });
+        assert_eq!(app.posts.as_ref().unwrap()[app.selected].id, 3);
+        assert_eq!(app.react.as_ref().unwrap().msg, 3);
+
+        // Without a connection the send fails, keeps the picker and the counts.
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.key(&client, K::Enter),
+        )
+        .await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        if let Ok(Err(e)) = sent {
+            assert!(e.to_string().starts_with("Ошибка реакции"))
+        }
+        assert!(app.react.is_some());
+        assert_eq!(
+            app.posts.as_ref().unwrap()[app.selected].reactions[0].count,
+            2
+        );
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.react.is_none() && app.focus == Focus::History);
+    }
+
+    #[tokio::test]
+    async fn reaction_picker_closes_repolls_and_scrolls() {
+        use crate::{Batch, K, Load, REACTIONS};
+        let client = test_client();
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        let open = async |app: &mut App| {
+            app.selected = 1;
+            app.focus = Focus::History;
+            app.key(&client, K::Char('e')).await.unwrap()
+        };
+        // A refresh without the bound message closes the picker.
+        open(&mut app).await;
+        let mut posts = app.posts.clone().unwrap();
+        posts.retain(|p| p.id != 3);
+        app.load = Load::Latest;
+        app.apply_history(Batch {
+            posts,
+            more: false,
+            emoji: Default::default(),
+        });
+        assert!(app.react.is_none());
+        // So does a jump that drops the history.
+        open(&mut app).await;
+        app.jump(Load::Latest);
+        assert!(app.react.is_none() && app.posts.is_none());
+
+        // A confirmed reaction closes the picker and marks the in-flight poll stale.
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        open(&mut app).await;
+        let peer = app.chats[0].peer.id;
+        app.reacted(peer, 3, Some("👍"));
+        assert!(app.react.is_none() && app.repoll);
+        let chip = &app.posts.as_ref().unwrap()[1].reactions[0];
+        assert_eq!(
+            (chip.emoji.as_str(), chip.count, chip.mine),
+            ("👍", 1, true)
+        );
+
+        // A narrow pane keeps the selected chip on screen at both ends.
+        open(&mut app).await;
+        for _ in 0..REACTIONS.len() {
+            app.key(&client, K::Right).await.unwrap();
+        }
+        let screen = render(&mut app, 30, 24);
+        assert!(screen.contains("✕") && !screen.contains("Реакция"));
+        for _ in 0..REACTIONS.len() {
+            app.key(&client, K::Left).await.unwrap();
+        }
+        assert!(render(&mut app, 30, 24).contains("👍"));
+    }
+
+    #[test]
+    fn own_reaction_replace_and_remove() {
+        use crate::{Reaction, set_own};
+        let chip = |emoji: &str, count, mine, paid| Reaction {
+            emoji: emoji.into(),
+            custom: None,
+            count,
+            mine,
+            paid,
+        };
+        let mut list = vec![
+            chip("🔥", 2, true, false),
+            chip("⭐", 3, true, true),
+            chip("❤", 1, false, false),
+        ];
+        let state = |list: &[Reaction]| -> Vec<(String, i32, bool)> {
+            list.iter()
+                .map(|r| (r.emoji.clone(), r.count, r.mine))
+                .collect()
+        };
+        set_own(&mut list, Some("❤"));
+        assert_eq!(
+            state(&list),
+            [
+                ("🔥".into(), 1, false),
+                ("⭐".into(), 3, true),
+                ("❤".into(), 2, true)
+            ]
+        );
+        set_own(&mut list, None);
+        set_own(&mut list, Some("👍"));
+        set_own(&mut list, None);
+        set_own(&mut list, Some("👍"));
+        assert_eq!(
+            state(&list),
+            [
+                ("🔥".into(), 1, false),
+                ("⭐".into(), 3, true),
+                ("❤".into(), 1, false),
+                ("👍".into(), 1, true)
+            ]
+        );
     }
 
     #[tokio::test]

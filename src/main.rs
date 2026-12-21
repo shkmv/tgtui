@@ -106,6 +106,42 @@ struct Reaction {
     custom: Option<i64>,
     count: i32,
     mine: bool,
+    /// Paid stars, which the picker neither offers nor removes.
+    paid: bool,
+}
+
+/// Free standard reactions offered by the picker.
+const REACTIONS: [&str; 8] = ["👍", "❤", "🔥", "😁", "😢", "🎉", "🙏", "👎"];
+
+/// Reaction picker bound to its message, so a history refresh cannot retarget it.
+struct React {
+    peer: PeerRef,
+    msg: i32,
+    /// Index in `REACTIONS`; `REACTIONS.len()` removes the own reaction.
+    choice: usize,
+}
+
+/// Applies a confirmed own reaction: the previous one is replaced, `None` removes it.
+fn set_own(reactions: &mut Vec<Reaction>, emoji: Option<&str>) {
+    for r in reactions.iter_mut().filter(|r| r.mine && !r.paid) {
+        r.mine = false;
+        r.count -= 1;
+    }
+    reactions.retain(|r| r.count > 0);
+    let Some(emoji) = emoji else { return };
+    let same = |r: &&mut Reaction| !r.paid && r.custom.is_none() && r.emoji == emoji;
+    if let Some(r) = reactions.iter_mut().find(same) {
+        r.count += 1;
+        r.mine = true;
+    } else {
+        reactions.push(Reaction {
+            emoji: emoji.into(),
+            custom: None,
+            count: 1,
+            mine: true,
+            paid: false,
+        })
+    }
 }
 
 fn reactions(m: &Message) -> Vec<Reaction> {
@@ -135,6 +171,7 @@ fn reactions(m: &Message) -> Vec<Reaction> {
                 custom,
                 count: item.count,
                 mine: item.chosen_order.is_some(),
+                paid: matches!(item.reaction, Kind::Paid),
             })
         })
         .collect()
@@ -720,6 +757,9 @@ struct App {
     summaries: PathBuf,
     emoji: HashMap<i64, String>,
     bell: Bell,
+    react: Option<React>,
+    /// A confirmed reaction makes the in-flight history poll stale.
+    repoll: bool,
 }
 
 impl App {
@@ -921,9 +961,59 @@ impl App {
         } else {
             Load::Latest
         };
+        // The reaction picker keeps marking its message when new ones arrive
+        // and closes when the message is gone.
+        let peer = chat.peer.id;
+        if let Some(react) = &self.react {
+            match (batch.posts.iter()).position(|p| react.peer.id == peer && p.id == react.msg) {
+                Some(pos) => self.selected = pos,
+                None => self.react = None,
+            }
+        }
         self.posts = Some(batch.posts);
     }
+    async fn react_key(&mut self, client: &Client, key: K) -> Result<()> {
+        let Some(react) = &mut self.react else {
+            return Ok(());
+        };
+        match key {
+            K::Esc => self.react = None,
+            K::Left | K::Up => react.choice = react.choice.saturating_sub(1),
+            K::Right | K::Down => react.choice = (react.choice + 1).min(REACTIONS.len()),
+            K::Enter => {
+                let (peer, msg) = (react.peer, react.msg);
+                let emoji = REACTIONS.get(react.choice).copied();
+                let request = tl::functions::messages::SendReaction {
+                    big: false,
+                    add_to_recent: emoji.is_some(),
+                    peer: peer.into(),
+                    msg_id: msg,
+                    reaction: emoji
+                        .map(|e| vec![tl::types::ReactionEmoji { emoticon: e.into() }.into()]),
+                };
+                // On failure the picker stays open for another try.
+                (client.invoke(&request).await).map_err(|e| format!("Ошибка реакции · {e}"))?;
+                self.reacted(peer.id, msg, emoji);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Shows a confirmed own reaction and closes the picker.
+    fn reacted(&mut self, peer: PeerId, msg: i32, emoji: Option<&str>) {
+        self.react = None;
+        // A poll started before the reaction would bring back the old chips.
+        self.repoll = true;
+        let open = self.index().is_some_and(|i| self.chats[i].peer.id == peer);
+        let last = self.find(peer).and_then(|i| self.chats[i].last.as_mut());
+        let posts = self.posts.iter_mut().flatten().filter(|_| open);
+        for post in posts.chain(last).filter(|p| p.id == msg) {
+            set_own(&mut post.reactions, emoji)
+        }
+    }
     fn jump(&mut self, load: Load) {
+        // The picker's message leaves the screen with the history.
+        self.react = None;
         self.load = load;
         self.posts = None;
         self.selected = 0;
@@ -1126,6 +1216,7 @@ impl App {
             K::Char('ф') => K::Char('a'),
             K::Char('к') => K::Char('r'),
             K::Char('К') => K::Char('R'),
+            K::Char('у') => K::Char('e'),
             K::Char('й') => K::Char('q'),
             _ => key,
         }
@@ -1137,6 +1228,9 @@ impl App {
                 self.image = None
             }
             return Ok(());
+        }
+        if self.react.is_some() {
+            return self.react_key(client, key).await;
         }
         let index = self.index();
         if matches!(self.focus, Focus::Chats | Focus::History) {
@@ -1266,6 +1360,19 @@ impl App {
                     self.focus = Focus::Write;
                 }
                 UNREPLY if let Some(i) = index => self.chats[i].draft.reply = None,
+                K::Char('e')
+                    if let Some(post) = (self.posts.as_ref())
+                        .and_then(|p| p.get(self.selected))
+                        .filter(|p| p.id > 0) =>
+                {
+                    let own = (post.reactions.iter()).find(|r| r.mine && !r.paid);
+                    let choice = own.and_then(|r| REACTIONS.iter().position(|e| *e == r.emoji));
+                    self.react = Some(React {
+                        peer: self.chats[index.unwrap()].peer,
+                        msg: post.id,
+                        choice: choice.unwrap_or(0),
+                    });
+                }
                 K::Char('r') | K::F(5) => self.jump(Load::Latest),
                 K::End if self.load != Load::Latest => self.jump(Load::Latest),
                 K::Char('u' | 'г') => {
@@ -1472,6 +1579,7 @@ impl App {
                     if k.modifiers.contains(Mod::CONTROL) && k.code == K::Char('c')
                         || matches!(self.focus, Focus::Chats | Focus::History)
                             && self.image.is_none()
+                            && self.react.is_none()
                             && code == K::Char('q')
                     {
                         return Ok(());
@@ -1498,6 +1606,7 @@ impl App {
             if matches!(key, K::Char('s' | 'ы'))
                 && matches!(self.focus, Focus::History | Focus::Chats)
                 && self.image.is_none()
+                && self.react.is_none()
                 && let Some(i) = self.index()
             {
                 self.status = "Открываю личную сводку…".into();
@@ -1512,6 +1621,7 @@ impl App {
             let old_load = self.load;
             let sending = self.focus == Focus::Write && key == K::Enter;
             let refresh = self.image.is_none()
+                && self.react.is_none()
                 && matches!(self.focus, Focus::History | Focus::Chats)
                 && matches!(key, K::Char('r') | K::F(5));
             if self.image.is_none() {
@@ -1519,6 +1629,8 @@ impl App {
                     "Отправка…"
                 } else if refresh {
                     "Обновление…"
+                } else if self.react.is_some() && key == K::Enter {
+                    "Отправка реакции…"
                 } else if self.focus == Focus::History
                     && key == K::Enter
                     && self
@@ -1549,7 +1661,8 @@ impl App {
                 }
             }
             let changed = old != self.chat_position();
-            if changed || refresh || sending || old_load != self.load {
+            let reacted = std::mem::take(&mut self.repoll);
+            if changed || refresh || sending || reacted || old_load != self.load {
                 if let Some(job) = task.take() {
                     job.abort()
                 }
