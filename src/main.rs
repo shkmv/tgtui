@@ -11,7 +11,7 @@ use crossterm::{
 use grammers_client::{
     Client, SenderPool, SignInError,
     media::Media,
-    message::Message,
+    message::{InputMessage, Message},
     peer::{Dialog, Peer},
     sender::UpdatesConfiguration,
     tl,
@@ -157,9 +157,43 @@ fn forward_label(mut m: Message) -> Option<String> {
     })
 }
 
+/// Target of a reply. `Some(None)` marks a reply to another chat, a story or a gone message.
+fn reply_target(m: &Message) -> Option<Option<i32>> {
+    let tl::enums::Message::Message(raw) = &m.raw else {
+        return None;
+    };
+    Some(match raw.reply_to.as_ref()? {
+        tl::enums::MessageReplyHeader::Header(h) => {
+            // A forum topic message without its own reply points at the topic root.
+            if h.forum_topic && h.reply_to_top_id.is_none() {
+                return None;
+            }
+            let here = (h.reply_to_peer_id.clone()).is_none_or(|p| PeerId::from(p) == m.peer_id());
+            h.reply_to_msg_id.filter(|_| here)
+        }
+        tl::enums::MessageReplyHeader::MessageReplyStoryHeader(_) => None,
+    })
+}
+
+/// Short one-line preview of a message for reply contexts.
+fn quote(post: &Post) -> String {
+    let line = post.text.lines().map(str::trim).find(|l| !l.is_empty());
+    let line = line.unwrap_or_default();
+    let mut short: String = line.graphemes(true).take(40).collect();
+    if short.len() < line.len() {
+        short.push('…')
+    }
+    if post.sender.is_empty() {
+        short
+    } else {
+        format!("{}: {short}", post.sender)
+    }
+}
+
 #[derive(Clone)]
 struct Post {
     id: i32,
+    reply: Option<Option<i32>>,
     forward: Option<String>,
     reactions: Vec<Reaction>,
     sender: String,
@@ -192,6 +226,7 @@ impl From<Message> for Post {
         text.extend(m.text().chars().filter(printable));
         Self {
             id: m.id(),
+            reply: reply_target(&m),
             sender: if m.outgoing() {
                 "Вы".into()
             } else {
@@ -215,6 +250,8 @@ impl From<Message> for Post {
 struct Draft {
     text: String,
     cursor: usize,
+    /// Message id the draft answers and its short preview.
+    reply: Option<(i32, String)>,
 }
 impl Draft {
     fn insert(&mut self, text: &str) {
@@ -367,6 +404,8 @@ const THROTTLE: Duration = Duration::from_millis(250);
 const BELL_GAP: Duration = Duration::from_secs(2);
 /// Status shown while the live stream is down.
 const LOST: &str = "Нет живых обновлений";
+/// Ctrl+X drops the reply target and keeps the text.
+const UNREPLY: K = K::Char('\u{18}');
 
 /// Live Telegram event, converted off the UI task.
 enum Live {
@@ -1086,6 +1125,7 @@ impl App {
             K::Char('ш') => K::Char('i'),
             K::Char('ф') => K::Char('a'),
             K::Char('к') => K::Char('r'),
+            K::Char('К') => K::Char('R'),
             K::Char('й') => K::Char('q'),
             _ => key,
         }
@@ -1140,13 +1180,16 @@ impl App {
                 match key {
                     K::Esc => self.focus = Focus::History,
                     K::Tab => self.focus = Focus::Chats,
+                    UNREPLY => chat.draft.reply = None,
                     K::Enter if !chat.draft.text.trim().is_empty() => {
                         if chat.draft.text.chars().count() > 4096 {
                             return Err("Максимум 4096 символов".into());
                         }
-                        let sent = client
-                            .send_message(chat.peer, chat.draft.text.clone())
-                            .await?;
+                        let message = InputMessage::new()
+                            .text(chat.draft.text.clone())
+                            .reply_to(chat.draft.reply.as_ref().map(|r| r.0));
+                        // On failure the text and reply target stay for another try.
+                        let sent = client.send_message(chat.peer, message).await?;
                         chat.draft = Draft::default();
                         self.arrived(index.unwrap(), sent.clone().into());
                         if matches!(self.load, Load::After(_)) {
@@ -1214,6 +1257,15 @@ impl App {
                         self.focus = Focus::Write
                     }
                 }
+                K::Char('R')
+                    if let Some(post) = (self.posts.as_ref())
+                        .and_then(|p| p.get(self.selected))
+                        .filter(|p| p.id > 0) =>
+                {
+                    self.chats[index.unwrap()].draft.reply = Some((post.id, quote(post)));
+                    self.focus = Focus::Write;
+                }
+                UNREPLY if let Some(i) = index => self.chats[i].draft.reply = None,
                 K::Char('r') | K::F(5) => self.jump(Load::Latest),
                 K::End if self.load != Load::Latest => self.jump(Load::Latest),
                 K::Char('u' | 'г') => {
@@ -1409,6 +1461,7 @@ impl App {
                             (Focus::Search, K::Char('n' | 'j')) => K::Down,
                             (Focus::Search, K::Char('p' | 'k')) => K::Up,
                             (Focus::Chats | Focus::History, K::Char('p')) => K::Char('/'),
+                            (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
                             // Unbound Ctrl+letter must not type or trigger the plain letter.
                             (_, K::Char(_)) => K::Null,
                             (_, key) => key,

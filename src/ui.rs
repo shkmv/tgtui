@@ -1,4 +1,4 @@
-use super::{App, Draft, Focus, Post, clean, photo};
+use super::{App, Draft, Focus, Post, clean, photo, quote};
 use ratatui::{
     prelude::*,
     widgets::{Block, Paragraph, Wrap},
@@ -198,13 +198,20 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some()) =>
                 {
-                    "Enter фото   i ввод   s сводка   j/k история   h чаты   u непрочитанные"
+                    "Enter фото   i ввод   R ответить   s сводка   j/k история   h чаты   u непрочитанные"
                 }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
-                    "u непрочитанные   s сводка   G вниз   j/k история   i ввод   h чаты"
+                    "u непрочитанные   R ответить   s сводка   G вниз   j/k история   i ввод   h чаты"
                 }
                 Focus::History => {
-                    "i ввод   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
+                    "i ввод   R ответить   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
+                }
+                Focus::Write
+                    if self
+                        .index()
+                        .is_some_and(|i| self.chats[i].draft.reply.is_some()) =>
+                {
+                    "Enter ответить   Ctrl+X без ответа   Esc свернуть   Tab чаты"
                 }
                 Focus::Write => "Enter отправить   Esc свернуть   Tab чаты",
             }
@@ -501,12 +508,18 @@ impl App {
         } else {
             1
         };
-        let [head, body, input] = Layout::vertical([
+        let reply = chat.draft.reply.as_ref().filter(|_| r.height >= 10);
+        let [head, body, replying, input] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
+            Constraint::Length(u16::from(reply.is_some())),
             Constraint::Length(if r.height < 10 { 1 } else { rows + 2 }),
         ])
         .areas(r);
+        if let Some((_, preview)) = reply {
+            let label = vec!["↩ Ответ · ".fg(BLUE), preview.as_str().fg(DIM)];
+            f.render_widget(Line::from(label), pad(replying, 3));
+        }
         let mut title = vec![
             chat.title
                 .as_str()
@@ -552,7 +565,11 @@ impl App {
         let mut used = 0usize;
         let mut cards = Vec::new();
         for (idx, post) in posts.iter().enumerate().skip(self.bottom) {
-            let (msg, w, h) = bubble(post, body.width, today, read_out);
+            let reply = post.reply.map(|target| {
+                let found = target.and_then(|id| posts.iter().find(|p| p.id == id));
+                found.map_or_else(|| "Ответ на сообщение".into(), quote)
+            });
+            let (msg, w, h) = bubble(post, reply, body.width, today, read_out);
             cards.push((msg, w, h));
             used += usize::from(h) + 1;
             if idx == selected {
@@ -673,6 +690,7 @@ fn ticks(post: &Post, read_out: Option<i32>) -> Option<Span<'static>> {
 
 fn bubble(
     post: &Post,
+    reply: Option<String>,
     width: u16,
     today: jiff::civil::Date,
     read_out: Option<i32>,
@@ -689,6 +707,9 @@ fn bubble(
         header.extend([" ".into(), mark])
     }
     let mut lines = vec![Line::from(header)];
+    if let Some(reply) = reply {
+        lines.push(Line::from(format!("↩ {reply}")).fg(BLUE))
+    }
     let max = (width.saturating_mul(4) / 5).clamp(10, 76).min(width - 4);
     post_lines(post, &mut lines, max, 9);
     let w = lines
@@ -791,6 +812,7 @@ mod tests {
     fn post(sender: &str, text: &str) -> Post {
         Post {
             id: 1,
+            reply: None,
             sender: sender.into(),
             text: text.into(),
             out: sender == "Вы",
@@ -1277,6 +1299,89 @@ mod tests {
         assert!(render(&mut app, 80, 24).contains("NORMAL"));
         app.key(&client, K::Char('/')).await.unwrap();
         assert!(render(&mut app, 80, 24).contains("SEARCH"));
+    }
+
+    #[tokio::test]
+    async fn reply_draft_cancel_send_and_context() {
+        use crate::{K, UNREPLY};
+        let client = test_client();
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        app.selected = 2;
+        let key = app.normal_key(K::Char('К'));
+        app.key(&client, key).await.unwrap();
+        assert!(app.focus == Focus::Write);
+        let quote = "Анна: Поедем сегодня на набережную? Там открыл…";
+        assert_eq!(app.chats[0].draft.reply, Some((2, quote.into())));
+        app.key(&client, K::Char('Д')).await.unwrap();
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("↩ Ответ · Анна: Поедем") && screen.contains("Ctrl+X"));
+        app.key(&client, UNREPLY).await.unwrap();
+        assert_eq!(app.chats[0].draft.reply, None);
+        assert_eq!(app.chats[0].draft.text, "Д");
+        app.key(&client, K::Esc).await.unwrap();
+        app.key(&client, K::Char('R')).await.unwrap();
+        // Without a connection the send fails and keeps both the text and the target.
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.key(&client, K::Enter),
+        )
+        .await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert_eq!(app.chats[0].draft.text, "Д");
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
+
+        app.focus = Focus::History;
+        app.selected = 0;
+        let posts = app.posts.as_mut().unwrap();
+        posts[0].reply = Some(Some(2));
+        posts[1].reply = Some(Some(99));
+        let screen = render(&mut app, 96, 30);
+        assert!(screen.contains("↩ Анна: Поедем") && screen.contains("↩ Ответ на сообщение"));
+    }
+
+    #[tokio::test]
+    async fn reply_target_from_header() {
+        use grammers_client::{
+            message::{InputMessage, Message},
+            tl::{enums, types},
+        };
+        let app = fixture();
+        let mut m = Message::from_raw_short_updates(
+            &test_client(),
+            types::UpdateShortSentMessage {
+                out: true,
+                id: 10,
+                pts: 0,
+                pts_count: 0,
+                date: 0,
+                media: None,
+                entities: None,
+                ttl_period: None,
+            },
+            InputMessage::new().text("Ок").reply_to(Some(7)),
+            app.chats[0].peer,
+        );
+        assert_eq!(Post::from(m.clone()).reply, Some(Some(7)));
+        let enums::Message::Message(raw) = &mut m.raw else {
+            unreachable!()
+        };
+        let Some(enums::MessageReplyHeader::Header(header)) = &mut raw.reply_to else {
+            unreachable!()
+        };
+        header.forum_topic = true;
+        assert_eq!(Post::from(m.clone()).reply, None);
+        let enums::Message::Message(raw) = &mut m.raw else {
+            unreachable!()
+        };
+        let Some(enums::MessageReplyHeader::Header(header)) = &mut raw.reply_to else {
+            unreachable!()
+        };
+        header.forum_topic = false;
+        header.reply_to_peer_id = Some(types::PeerUser { user_id: 99 }.into());
+        assert_eq!(Post::from(m).reply, Some(None));
     }
 
     #[tokio::test]
