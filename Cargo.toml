@@ -11,6 +11,7 @@ grammers-session = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jiff = "0.2"
 nucleo-matcher = "0.3"
+pulldown-cmark = { version = "0.13.4", default-features = false }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rpassword = "7.5.5"

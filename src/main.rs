@@ -855,6 +855,10 @@ struct App {
     /// Text width and first visible row of the popup editor, kept by drawing.
     editor_width: u16,
     editor_top: usize,
+    /// The popup editor shows the draft read-only as rendered Markdown.
+    markdown: bool,
+    /// First visible row of the Markdown preview, clamped by drawing.
+    markdown_top: usize,
 }
 
 impl App {
@@ -1368,13 +1372,36 @@ impl App {
                 let i = index.unwrap();
                 let draft = &mut self.chats[i].draft;
                 match key {
-                    EDITOR => self.editor = !self.editor,
+                    EDITOR => {
+                        self.editor = !self.editor;
+                        self.markdown = false
+                    }
+                    K::F(3) if self.editor => {
+                        self.markdown = !self.markdown;
+                        self.markdown_top = 0
+                    }
+                    // The preview only scrolls: no editing, reply changes or sending.
+                    K::Esc if self.markdown => self.markdown = false,
+                    K::Up if self.markdown => {
+                        self.markdown_top = self.markdown_top.saturating_sub(1)
+                    }
+                    K::Down if self.markdown => {
+                        self.markdown_top = self.markdown_top.saturating_add(1)
+                    }
+                    K::PageUp if self.markdown => {
+                        self.markdown_top = self.markdown_top.saturating_sub(10)
+                    }
+                    K::PageDown if self.markdown => {
+                        self.markdown_top = self.markdown_top.saturating_add(10)
+                    }
+                    K::Home if self.markdown => self.markdown_top = 0,
+                    K::End if self.markdown => self.markdown_top = usize::MAX,
+                    _ if self.markdown => {}
                     K::Esc if self.editor => self.editor = false,
                     K::Esc => self.focus = Focus::History,
                     K::Tab if self.editor => {}
                     K::Tab => self.focus = Focus::Chats,
                     UNREPLY => draft.reply = None,
-                    // F3 is reserved for a Markdown preview.
                     K::F(3) => {}
                     K::F(2) if self.editor => self.send(client, i).await?,
                     K::Enter if !self.editor => self.send(client, i).await?,
@@ -1476,6 +1503,22 @@ impl App {
             },
         }
         Ok(())
+    }
+    /// Bracketed paste only inserts text, line breaks never send. The preview is read-only.
+    fn paste(&mut self, text: &str) {
+        let text = pasted(text);
+        match self.focus {
+            Focus::Write if self.markdown => {}
+            Focus::Write => {
+                let i = self.index().unwrap();
+                self.chats[i].draft.insert(&text);
+            }
+            Focus::Search => {
+                self.picker.query.insert(&clean(&text));
+                self.picker.update(&self.chats, &self.folders);
+            }
+            _ => {}
+        }
     }
     /// Sends the draft of chat `i`. On failure the text and reply target stay for another try.
     async fn send(&mut self, client: &Client, i: usize) -> Result<()> {
@@ -1698,19 +1741,7 @@ impl App {
                     code
                 }
                 Event::Paste(text) => {
-                    // Bracketed paste only inserts text, line breaks never send.
-                    let text = pasted(&text);
-                    match self.focus {
-                        Focus::Write => {
-                            let i = self.index().unwrap();
-                            self.chats[i].draft.insert(&text);
-                        }
-                        Focus::Search => {
-                            self.picker.query.insert(&clean(&text));
-                            self.picker.update(&self.chats, &self.folders);
-                        }
-                        _ => {}
-                    }
+                    self.paste(&text);
                     K::Null
                 }
                 _ => continue,
@@ -1731,8 +1762,9 @@ impl App {
                 continue;
             }
             let old_load = self.load;
-            let sending =
-                self.focus == Focus::Write && key == if self.editor { K::F(2) } else { K::Enter };
+            let sending = self.focus == Focus::Write
+                && !self.markdown
+                && key == if self.editor { K::F(2) } else { K::Enter };
             let refresh = self.image.is_none()
                 && self.react.is_none()
                 && matches!(self.focus, Focus::History | Focus::Chats)
