@@ -1129,6 +1129,7 @@ mod tests {
                 post("Анна", "Один"),
             ],
             more: false,
+            emoji: Default::default(),
         });
         app.focus = Focus::Chats;
         render(&mut app, 120, 30);
@@ -1161,7 +1162,11 @@ mod tests {
             id: 20,
             ..post("Анна", "Старое")
         });
-        app.apply_history(Batch { posts, more: false });
+        app.apply_history(Batch {
+            posts,
+            more: false,
+            emoji: Default::default(),
+        });
         assert_eq!(app.selected, 2);
         let screen = render(&mut app, 56, 23);
         assert!(screen.find("Привет!").unwrap() < screen.find("Непрочитанные").unwrap());
@@ -1191,6 +1196,7 @@ mod tests {
         app.apply_history(Batch {
             posts: page(101..=150),
             more: true,
+            emoji: Default::default(),
         });
         assert!(app.load == Load::After(150));
         assert_eq!(app.selected, 49);
@@ -1205,6 +1211,7 @@ mod tests {
         app.apply_history(Batch {
             posts: page(151..=175),
             more: false,
+            emoji: Default::default(),
         });
         let posts = app.posts.as_ref().unwrap();
         assert_eq!(posts[app.selected].id, 150);

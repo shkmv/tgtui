@@ -320,6 +320,8 @@ enum Load {
 struct Batch {
     posts: Vec<Post>,
     more: bool,
+    /// Custom emoji alt texts; "✦" marks ids Telegram answered without one.
+    emoji: HashMap<i64, String>,
 }
 
 async fn history(
@@ -386,6 +388,9 @@ async fn history(
         let Ok(Ok(docs)) = timeout(Duration::from_secs(2), client.invoke(&request)).await else {
             break;
         };
+        for &id in batch {
+            known.insert(id, "✦".into());
+        }
         for doc in docs {
             if let tl::enums::Document::Document(d) = doc {
                 for attr in d.attributes {
@@ -403,7 +408,11 @@ async fn history(
             reaction.emoji.clone_from(emoji);
         }
     }
-    Ok(Batch { posts, more })
+    Ok(Batch {
+        posts,
+        more,
+        emoji: known,
+    })
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -437,6 +446,7 @@ struct App {
     status: String,
     pending_g: bool,
     summaries: PathBuf,
+    emoji: HashMap<i64, String>,
 }
 
 impl App {
@@ -900,6 +910,9 @@ impl App {
                     && job.is_finished()
                 {
                     let result = task.take().unwrap().await?;
+                    if let Ok(batch) = &result {
+                        self.emoji.clone_from(&batch.emoji)
+                    }
                     if self.focus != Focus::Search
                         && self.selected == 0
                         && self.scroll == 0
@@ -929,14 +942,7 @@ impl App {
                     && (terminal.size()?.width >= ui::SPLIT
                         || matches!(self.focus, Focus::History | Focus::Write))
                 {
-                    let known = self
-                        .posts
-                        .iter()
-                        .flatten()
-                        .flat_map(|p| &p.reactions)
-                        .filter(|r| r.emoji != "✦")
-                        .filter_map(|r| Some((r.custom?, r.emoji.clone())))
-                        .collect();
+                    let known = self.emoji.clone();
                     let chat = &self.chats[i];
                     let request = history(
                         client.clone(),
