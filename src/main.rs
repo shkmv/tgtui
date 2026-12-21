@@ -72,6 +72,11 @@ async fn login() -> Result<Client> {
     Ok(client)
 }
 
+/// Drops terminal control characters but keeps line breaks.
+fn printable(c: &char) -> bool {
+    !c.is_control() || *c == '\n'
+}
+
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -174,7 +179,7 @@ impl From<Message> for Post {
         if !text.is_empty() && !text.ends_with(' ') && !m.text().is_empty() {
             text.push('\n');
         }
-        text.extend(m.text().chars().filter(|c| !c.is_control() || *c == '\n'));
+        text.extend(m.text().chars().filter(printable));
         Self {
             id: m.id(),
             sender: if m.outgoing() {
@@ -324,6 +329,15 @@ struct Batch {
     emoji: HashMap<i64, String>,
 }
 
+async fn latest(client: &Client, peer: PeerRef) -> Result<Vec<Post>> {
+    let mut iter = client.iter_messages(peer).limit(PAGE);
+    let mut posts = Vec::new();
+    while let Some(m) = iter.next().await? {
+        posts.push(m.into())
+    }
+    Ok(posts)
+}
+
 async fn history(
     client: Client,
     peer: PeerRef,
@@ -339,10 +353,7 @@ async fn history(
         _ => None,
     };
     if after.is_none() {
-        let mut history = client.iter_messages(peer).limit(PAGE);
-        while let Some(m) = history.next().await? {
-            posts.push(m.into())
-        }
+        posts = latest(&client, peer).await?;
         if load == Load::Open
             && unread > 0
             && posts.len() == PAGE
@@ -367,10 +378,7 @@ async fn history(
         }
         posts.reverse();
         if posts.is_empty() && load == Load::Open {
-            let mut latest = client.iter_messages(peer).limit(PAGE);
-            while let Some(m) = latest.next().await? {
-                posts.push(m.into())
-            }
+            posts = latest(&client, peer).await?;
         }
     }
     let mut ids: Vec<_> = posts
@@ -982,10 +990,7 @@ impl App {
                     code
                 }
                 Event::Paste(text) => {
-                    let text: String = text
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == '\n')
-                        .collect();
+                    let text: String = text.chars().filter(printable).collect();
                     match self.focus {
                         Focus::Write => {
                             let i = self.index().unwrap();

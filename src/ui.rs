@@ -32,13 +32,14 @@ fn center(f: &mut Frame, r: Rect, s: &str) {
     }
 }
 
-fn date(t: jiff::Timestamp, today: jiff::civil::Date) -> String {
+/// Time for today, otherwise the `older` format.
+fn date(t: jiff::Timestamp, today: jiff::civil::Date, older: &str) -> String {
     let local = t.to_zoned(jiff::tz::TimeZone::system());
     local
         .strftime(if local.date() == today {
             "%H:%M"
         } else {
-            "%d.%m"
+            older
         })
         .to_string()
 }
@@ -368,7 +369,7 @@ impl App {
         let Some(post) = &chat.last else {
             return center(f, content, "Нет сообщений");
         };
-        let stamp = date(post.date, jiff::Zoned::now().date());
+        let stamp = date(post.date, jiff::Zoned::now().date(), "%d.%m");
         let meta = if post.sender == chat.title || post.sender.is_empty() {
             stamp
         } else {
@@ -437,7 +438,7 @@ impl App {
             let time = chat
                 .last
                 .as_ref()
-                .map(|p| date(p.date, today))
+                .map(|p| date(p.date, today, "%d.%m"))
                 .unwrap_or_default();
             let top = pad(row(item, 0), 2);
             let [title, stamp] =
@@ -454,9 +455,11 @@ impl App {
             } else {
                 String::new()
             };
-            let [preview, badge_area] =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(badge.len() as u16)])
-                    .areas(pad(row(item, 1), 2));
+            let [preview, badge_area] = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(badge.chars().count() as u16),
+            ])
+            .areas(pad(row(item, 1), 2));
             if !badge.is_empty() {
                 f.render_widget(badge.fg(BASE).bg(BLUE).bold(), badge_area)
             }
@@ -651,14 +654,7 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
 }
 
 fn bubble(post: &Post, width: u16, today: jiff::civil::Date) -> (Paragraph<'_>, u16, u16) {
-    let local = post.date.to_zoned(jiff::tz::TimeZone::system());
-    let stamp = local
-        .strftime(if local.date() == today {
-            "%H:%M"
-        } else {
-            "%d.%m %H:%M"
-        })
-        .to_string();
+    let stamp = date(post.date, today, "%d.%m %H:%M");
     let mut lines = vec![Line::from(vec![
         post.sender
             .as_str()

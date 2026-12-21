@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     env, fs,
     io::{self, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::Duration,
 };
@@ -92,7 +92,7 @@ impl Config {
         let text: String = text
             .trim()
             .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
+            .filter(crate::printable)
             .take(32000)
             .collect();
         if text.trim().is_empty() {
@@ -156,10 +156,17 @@ fn save(path: &Path, text: &str) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    // Write aside, then rename, so a crash never leaves a half-written summary.
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
     file.write_all(text.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -430,8 +437,8 @@ mod tests {
             .await
             .unwrap();
         server.join().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("42/99.txt");
+        let root = std::env::temp_dir().join(format!("tgtui-test-{}", std::process::id()));
+        let path = root.join("42/99.txt");
         save(&path, "old").unwrap();
         save(&path, &summary).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "Встреча завтра.");
@@ -439,5 +446,6 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_dir_all(root).unwrap();
     }
 }
