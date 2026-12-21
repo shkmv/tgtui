@@ -26,6 +26,7 @@ use ratatui::DefaultTerminal;
 use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
+    ops::Range,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::Arc,
@@ -85,6 +86,16 @@ async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
 /// Drops terminal control characters but keeps line breaks.
 fn printable(c: &char) -> bool {
     !c.is_control() || *c == '\n'
+}
+
+/// Pasted text with every line break style turned into `\n`, tabs into spaces
+/// and other controls dropped.
+fn pasted(text: &str) -> String {
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    text.chars().filter(printable).collect()
 }
 
 fn clean(s: &str) -> String {
@@ -321,6 +332,83 @@ impl Draft {
             _ => {}
         }
     }
+    /// Keys of the popup editor: arrows move by visual rows, Home and End stay on the line.
+    fn edit_key(&mut self, key: K, width: u16) {
+        match key {
+            K::Up | K::Down => self.vertical(key == K::Down, width),
+            K::Home => self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
+            K::End => {
+                let rest = &self.text[self.cursor..];
+                self.cursor += rest.find('\n').unwrap_or(rest.len())
+            }
+            K::Enter => self.insert("\n"),
+            _ => self.key(key),
+        }
+    }
+    /// Visual rows of the text wrapped at `width` columns, as byte ranges without line breaks.
+    /// A full last row gets an empty row after it for the cursor at the end.
+    fn rows(&self, width: u16) -> Vec<Range<usize>> {
+        let width = usize::from(width);
+        let mut rows = Vec::new();
+        let (mut start, mut x) = (0, 0);
+        for (i, g) in self.text.grapheme_indices(true) {
+            if g == "\n" {
+                rows.push(start..i);
+                (start, x) = (i + 1, 0);
+                continue;
+            }
+            let w = ratatui::text::Span::raw(g).width();
+            if x > 0 && x + w > width {
+                rows.push(start..i);
+                (start, x) = (i, 0);
+            }
+            x += w;
+        }
+        rows.push(start..self.text.len());
+        if x > 0 && x >= width {
+            rows.push(self.text.len()..self.text.len())
+        }
+        rows
+    }
+    /// Column and row of the cursor. At a soft wrap the cursor belongs to the next row.
+    fn spot(&self, rows: &[Range<usize>]) -> (usize, usize) {
+        let y = rows
+            .iter()
+            .rposition(|r| r.start <= self.cursor)
+            .unwrap_or(0);
+        let start = rows.get(y).map_or(0, |r| r.start);
+        (
+            ratatui::text::Span::raw(&self.text[start..self.cursor]).width(),
+            y,
+        )
+    }
+    /// Moves the cursor one visual row up or down, keeping its column where possible.
+    fn vertical(&mut self, down: bool, width: u16) {
+        let rows = self.rows(width);
+        let (x, y) = self.spot(&rows);
+        let Some(target) = (if down {
+            y.checked_add(1)
+        } else {
+            y.checked_sub(1)
+        }) else {
+            return;
+        };
+        let Some(row) = rows.get(target) else { return };
+        // The end of a soft-wrapped row is drawn at the start of the next one.
+        let soft = rows
+            .get(target + 1)
+            .is_some_and(|next| next.start == row.end);
+        let mut column = 0;
+        self.cursor = row.start;
+        for (i, g) in self.text[row.clone()].grapheme_indices(true) {
+            column += ratatui::text::Span::raw(g).width();
+            let end = row.start + i + g.len();
+            if column > x || soft && end == row.end {
+                break;
+            }
+            self.cursor = end;
+        }
+    }
 }
 
 struct Chat {
@@ -443,6 +531,8 @@ const BELL_GAP: Duration = Duration::from_secs(2);
 const LOST: &str = "Нет живых обновлений";
 /// Ctrl+X drops the reply target and keeps the text.
 const UNREPLY: K = K::Char('\u{18}');
+/// Ctrl+E opens or collapses the popup editor in INSERT.
+const EDITOR: K = K::Char('\u{5}');
 
 /// Live Telegram event, converted off the UI task.
 enum Live {
@@ -760,6 +850,11 @@ struct App {
     react: Option<React>,
     /// A confirmed reaction makes the in-flight history poll stale.
     repoll: bool,
+    /// The draft is edited in the popup editor.
+    editor: bool,
+    /// Text width and first visible row of the popup editor, kept by drawing.
+    editor_width: u16,
+    editor_top: usize,
 }
 
 impl App {
@@ -1270,34 +1365,21 @@ impl App {
         }
         match self.focus {
             Focus::Write => {
-                let chat = &mut self.chats[index.unwrap()];
+                let i = index.unwrap();
+                let draft = &mut self.chats[i].draft;
                 match key {
+                    EDITOR => self.editor = !self.editor,
+                    K::Esc if self.editor => self.editor = false,
                     K::Esc => self.focus = Focus::History,
+                    K::Tab if self.editor => {}
                     K::Tab => self.focus = Focus::Chats,
-                    UNREPLY => chat.draft.reply = None,
-                    K::Enter if !chat.draft.text.trim().is_empty() => {
-                        if chat.draft.text.chars().count() > 4096 {
-                            return Err("Максимум 4096 символов".into());
-                        }
-                        let message = InputMessage::new()
-                            .text(chat.draft.text.clone())
-                            .reply_to(chat.draft.reply.as_ref().map(|r| r.0));
-                        // On failure the text and reply target stay for another try.
-                        let sent = client.send_message(chat.peer, message).await?;
-                        chat.draft = Draft::default();
-                        self.arrived(index.unwrap(), sent.clone().into());
-                        if matches!(self.load, Load::After(_)) {
-                            self.posts = None
-                        }
-                        self.load = Load::Latest;
-                        let posts = self.posts.get_or_insert_default();
-                        posts.insert(0, sent.into());
-                        posts.truncate(PAGE);
-                        self.selected = 0;
-                        self.scroll = 0;
-                        self.focus = Focus::History;
-                    }
-                    _ => chat.draft.key(key),
+                    UNREPLY => draft.reply = None,
+                    // F3 is reserved for a Markdown preview.
+                    K::F(3) => {}
+                    K::F(2) if self.editor => self.send(client, i).await?,
+                    K::Enter if !self.editor => self.send(client, i).await?,
+                    _ if self.editor => draft.edit_key(key, self.editor_width),
+                    _ => draft.key(key),
                 }
             }
             Focus::Search => match key {
@@ -1393,6 +1475,34 @@ impl App {
                 _ => self.navigate(key),
             },
         }
+        Ok(())
+    }
+    /// Sends the draft of chat `i`. On failure the text and reply target stay for another try.
+    async fn send(&mut self, client: &Client, i: usize) -> Result<()> {
+        let chat = &mut self.chats[i];
+        if chat.draft.text.trim().is_empty() {
+            return Ok(());
+        }
+        if chat.draft.text.chars().count() > 4096 {
+            return Err("Максимум 4096 символов".into());
+        }
+        let message = InputMessage::new()
+            .text(chat.draft.text.clone())
+            .reply_to(chat.draft.reply.as_ref().map(|r| r.0));
+        let sent = client.send_message(chat.peer, message).await?;
+        chat.draft = Draft::default();
+        self.arrived(i, sent.clone().into());
+        if matches!(self.load, Load::After(_)) {
+            self.posts = None
+        }
+        self.load = Load::Latest;
+        let posts = self.posts.get_or_insert_default();
+        posts.insert(0, sent.into());
+        posts.truncate(PAGE);
+        self.selected = 0;
+        self.scroll = 0;
+        self.editor = false;
+        self.focus = Focus::History;
         Ok(())
     }
     async fn run(
@@ -1569,6 +1679,7 @@ impl App {
                             (Focus::Search, K::Char('p' | 'k')) => K::Up,
                             (Focus::Chats | Focus::History, K::Char('p')) => K::Char('/'),
                             (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
+                            (Focus::Write, K::Char('e' | 'у')) => EDITOR,
                             // Unbound Ctrl+letter must not type or trigger the plain letter.
                             (_, K::Char(_)) => K::Null,
                             (_, key) => key,
@@ -1587,7 +1698,8 @@ impl App {
                     code
                 }
                 Event::Paste(text) => {
-                    let text: String = text.chars().filter(printable).collect();
+                    // Bracketed paste only inserts text, line breaks never send.
+                    let text = pasted(&text);
                     match self.focus {
                         Focus::Write => {
                             let i = self.index().unwrap();
@@ -1619,7 +1731,8 @@ impl App {
                 continue;
             }
             let old_load = self.load;
-            let sending = self.focus == Focus::Write && key == K::Enter;
+            let sending =
+                self.focus == Focus::Write && key == if self.editor { K::F(2) } else { K::Enter };
             let refresh = self.image.is_none()
                 && self.react.is_none()
                 && matches!(self.focus, Focus::History | Focus::Chats)

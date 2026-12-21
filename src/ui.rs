@@ -1,7 +1,7 @@
 use super::{App, Draft, Focus, Post, REACTIONS, clean, photo, quote};
 use ratatui::{
     prelude::*,
-    widgets::{Block, Paragraph, Wrap},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -166,6 +166,9 @@ impl App {
             if !thread.is_empty() {
                 self.thread(f, thread)
             }
+            if self.editor && self.focus == Focus::Write {
+                self.draw_editor(f, main)
+            }
         }
         let (mode, color) = if self.image.is_some() {
             (" PHOTO ", BLUE)
@@ -207,14 +210,17 @@ impl App {
                 Focus::History => {
                     "i ввод   R ответить   e реакция   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
                 }
+                Focus::Write if self.editor => {
+                    "F2 отправить   Enter строка   ↑↓ строки   Ctrl+X без ответа   Ctrl+E/Esc свернуть"
+                }
                 Focus::Write
                     if self
                         .index()
                         .is_some_and(|i| self.chats[i].draft.reply.is_some()) =>
                 {
-                    "Enter ответить   Ctrl+X без ответа   Esc свернуть   Tab чаты"
+                    "Enter ответить   Ctrl+X без ответа   Ctrl+E редактор   Esc свернуть   Tab чаты"
                 }
-                Focus::Write => "Enter отправить   Esc свернуть   Tab чаты",
+                Focus::Write => "Enter отправить   Ctrl+E редактор   Esc свернуть   Tab чаты",
             }
         };
         if !self.status.is_empty() {
@@ -229,6 +235,58 @@ impl App {
                 .collect::<Vec<_>>();
             f.render_widget(Line::from(hints), pad(footer, 1));
         }
+    }
+
+    /// Compact popup over `area` for long drafts.
+    fn draw_editor(&mut self, f: &mut Frame, area: Rect) {
+        let Some(i) = self.index() else { return };
+        let draft = &self.chats[i].draft;
+        let (w, h) = (area.width.min(72), area.height.min(16));
+        let popup = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        let count = draft.text.chars().count();
+        let count = format!(" {count}/4096 ").fg(if count > 4096 { WARNING } else { DIM });
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(BLUE))
+            .title(" Редактор ".fg(BLUE).bold())
+            .title_top(Line::from(count).right_aligned())
+            .bg(ACTIVE)
+            .fg(TEXT);
+        let inner = pad(block.inner(popup), 1);
+        f.render_widget(Clear, popup);
+        f.render_widget(block, popup);
+        let reply = draft.reply.as_ref().filter(|_| inner.height > 2);
+        let [replying, text] = Layout::vertical([
+            Constraint::Length(u16::from(reply.is_some())),
+            Constraint::Min(0),
+        ])
+        .areas(inner);
+        if let Some((_, preview)) = reply {
+            let label = vec!["↩ Ответ · ".fg(BLUE), preview.as_str().fg(DIM)];
+            f.render_widget(Line::from(label), replying);
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.editor_width = text.width;
+        let (lines, x, y) = draft_lines(draft, text.width);
+        let height = usize::from(text.height);
+        self.editor_top = self
+            .editor_top
+            .clamp((y + 1).saturating_sub(height), y)
+            .min(lines.len().saturating_sub(height));
+        let visible: Vec<_> = lines
+            .into_iter()
+            .skip(self.editor_top)
+            .take(height)
+            .collect();
+        f.render_widget(Paragraph::new(visible), text);
+        f.set_cursor_position((text.x + x, text.y + (y - self.editor_top) as u16));
     }
 
     fn draw_picker(&self, f: &mut Frame, area: Rect) {
@@ -763,35 +821,20 @@ fn bubble(
 }
 
 fn draft_lines(draft: &Draft, width: u16) -> (Vec<Line<'_>>, u16, usize) {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut x = 0;
-    let mut cursor = None;
-    for (i, g) in draft.text.grapheme_indices(true) {
-        let w = Span::raw(g).width() as u16;
-        if g != "\n" && x + w > width {
-            lines.push(Line::from(&draft.text[start..i]));
-            start = i;
-            x = 0;
-        }
-        if i == draft.cursor {
-            cursor = Some((x.min(width - 1), lines.len()))
-        }
-        if g == "\n" {
-            lines.push(Line::from(&draft.text[start..i]));
-            start = i + 1;
-            x = 0;
-        } else {
-            x += w
-        }
+    let mut rows = draft.rows(width);
+    let (x, y) = draft.spot(&rows);
+    // The empty row after a full last row is only for the cursor at the end.
+    if draft.cursor < draft.text.len()
+        && rows.len() > 1
+        && rows[rows.len() - 2].end == draft.text.len()
+    {
+        rows.pop();
     }
-    lines.push(Line::from(&draft.text[start..]));
-    if x == width && cursor.is_none() {
-        lines.push(Line::default());
-        x = 0;
-    }
-    let (x, y) = cursor.unwrap_or((x, lines.len() - 1));
-    (lines, x, y)
+    let lines = rows
+        .into_iter()
+        .map(|r| Line::from(&draft.text[r]))
+        .collect();
+    (lines, x.min(usize::from(width.saturating_sub(1))) as u16, y)
 }
 
 #[cfg(test)]
@@ -1379,6 +1422,112 @@ mod tests {
         posts[1].reply = Some(Some(99));
         let screen = render(&mut app, 96, 30);
         assert!(screen.contains("↩ Анна: Поедем") && screen.contains("↩ Ответ на сообщение"));
+    }
+
+    #[tokio::test]
+    async fn popup_editor_newlines_send_and_collapse() {
+        use crate::{EDITOR, K};
+        let client = test_client();
+        let mut app = fixture();
+        app.posts.as_mut().unwrap()[0].id = 7;
+        app.selected = 0;
+        app.key(&client, K::Char('R')).await.unwrap();
+        app.key(&client, EDITOR).await.unwrap();
+        for key in [K::Char('Д'), K::Char('а'), K::Enter, K::Char('н'), K::F(3)] {
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Редактор") && screen.contains("4/4096"));
+        assert!(screen.contains("↩ Ответ") && screen.contains("F2 отправить"));
+        // Without a connection F2 fails visibly and keeps the editor, text and target.
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
+                .await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert!(app.editor && app.focus == Focus::Write);
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(!app.editor && app.focus == Focus::Write);
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        assert!(render(&mut app, 80, 24).contains("Ctrl+E редактор"));
+        app.key(&client, EDITOR).await.unwrap();
+        app.key(&client, EDITOR).await.unwrap();
+        assert!(!app.editor);
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.focus == Focus::History);
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+    }
+
+    #[test]
+    fn popup_editor_scrolls_to_cursor() {
+        let mut app = fixture();
+        app.focus = Focus::Write;
+        app.editor = true;
+        let lines: Vec<_> = (1..=30).map(|n| format!("строка{n}")).collect();
+        app.chats[0].draft.insert(&lines.join("\n"));
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("строка30") && !screen.contains("строка1 "));
+        app.chats[0].draft.cursor = 0;
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("строка1 ") && !screen.contains("строка30"));
+        // Shrinking text does not leave the top below the last full page.
+        app.chats[0].draft.cursor = app.chats[0].draft.text.len();
+        render(&mut app, 80, 24);
+        let top = app.editor_top;
+        assert!(top > 0);
+        let end = app.chats[0].draft.text.find("строка29").unwrap();
+        app.chats[0].draft.text.truncate(end);
+        app.chats[0].draft.cursor = app.chats[0].draft.text.len();
+        app.editor_top = 28;
+        let screen = render(&mut app, 80, 24);
+        assert_eq!(app.editor_top, top - 1);
+        assert!(screen.contains("строка28") && screen.contains(&format!("строка{} ", top)));
+    }
+
+    #[test]
+    fn editor_rows_and_cursor_moves() {
+        use crate::K;
+        let mut draft = Draft::default();
+        // "ab👩‍💻" fills 4 columns, so "cd" wraps to the next row.
+        draft.insert("ab👩‍💻cd\nxyz");
+        let rows: Vec<_> = (draft.rows(4).iter())
+            .map(|r| &draft.text[r.clone()])
+            .collect();
+        assert_eq!(rows, ["ab👩‍💻", "cd", "xyz"]);
+        assert_eq!(draft.spot(&draft.rows(4)), (3, 2));
+        draft.edit_key(K::Up, 4);
+        assert_eq!(&draft.text[draft.cursor..], "\nxyz");
+        draft.edit_key(K::Up, 4);
+        // The emoji spans columns 2-3, the cursor stops before it on a soft-wrapped row.
+        assert_eq!(&draft.text[draft.cursor..], "👩‍💻cd\nxyz");
+        draft.edit_key(K::End, 4);
+        assert_eq!(&draft.text[draft.cursor..], "\nxyz");
+        draft.edit_key(K::Down, 4);
+        draft.edit_key(K::Home, 4);
+        assert_eq!(&draft.text[draft.cursor..], "xyz");
+        draft.edit_key(K::Enter, 4);
+        assert_eq!(draft.text, "ab👩‍💻cd\n\nxyz");
+        draft.cursor = draft.text.find('x').unwrap() - 1;
+        draft.edit_key(K::Down, 4);
+        assert_eq!(&draft.text[draft.cursor..], "xyz");
+        // A full last row leaves an empty row for the cursor at the end.
+        let mut full = Draft::default();
+        full.insert("abcd");
+        assert_eq!(full.spot(&full.rows(4)), (0, 1));
+        assert_eq!(draft_lines(&full, 4).0.len(), 2);
+        // Away from the end the inline input has no phantom row, navigation still reaches it.
+        full.cursor = 1;
+        assert_eq!(draft_lines(&full, 4), (vec![Line::from("abcd")], 1, 0));
+        full.edit_key(K::Down, 4);
+        assert_eq!(full.cursor, 4);
+    }
+
+    #[test]
+    fn paste_keeps_line_breaks() {
+        assert_eq!(crate::pasted("a\r\nb\rc\nd\u{1b}[0m\u{7}"), "a\nb\nc\nd[0m");
+        assert_eq!(crate::pasted("\tx\ty"), "    x    y");
     }
 
     #[tokio::test]
