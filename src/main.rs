@@ -938,6 +938,8 @@ impl App {
                             (Focus::Search, K::Char('n' | 'j')) => K::Down,
                             (Focus::Search, K::Char('p' | 'k')) => K::Up,
                             (Focus::Chats | Focus::History, K::Char('p')) => K::Char('/'),
+                            // Unbound Ctrl+letter must not type or trigger the plain letter.
+                            (_, K::Char(_)) => K::Null,
                             (_, key) => key,
                         }
                     } else {
