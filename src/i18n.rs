@@ -1,0 +1,595 @@
+//! Interface language, picked once at startup from the locale. Only the client's own
+//! labels are translated: messages, chat titles and summary data stay as they are.
+
+/// Variables checked in order; the first non-empty one decides, like POSIX locales.
+const VARS: [&str; 4] = ["TGTUI_LANG", "LC_ALL", "LC_MESSAGES", "LANG"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    En,
+    Ru,
+}
+
+impl Lang {
+    /// Russian for `ru`, `ru_RU.UTF-8`, `ru-RU`, `ru@latin` and the like, otherwise English,
+    /// including `C` and `POSIX`.
+    pub fn parse(value: &str) -> Self {
+        let code = value.trim().split(['_', '-', '.', '@']).next();
+        if code.is_some_and(|c| c.eq_ignore_ascii_case("ru")) {
+            Self::Ru
+        } else {
+            Self::En
+        }
+    }
+    /// The language of the first non-empty variable in `VARS`, read through `var`.
+    pub fn detect(var: impl Fn(&str) -> Option<String>) -> Self {
+        VARS.iter()
+            .filter_map(|name| var(name))
+            .find(|value| !value.trim().is_empty())
+            .map_or(Self::En, |value| Self::parse(&value))
+    }
+    pub fn text(self) -> &'static Text {
+        match self {
+            Self::En => &EN,
+            Self::Ru => &RU,
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+
+/// Reads the language from the environment. Call before any text is shown.
+#[cfg_attr(test, allow(dead_code))]
+pub fn init() {
+    let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let _ = LANG.set(Lang::detect(var));
+}
+
+#[cfg(not(test))]
+pub fn lang() -> Lang {
+    LANG.get().copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Each test thread picks its own language; Russian matches the existing fixtures.
+    static TEST_LANG: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::Ru) };
+}
+
+#[cfg(test)]
+pub fn lang() -> Lang {
+    TEST_LANG.get()
+}
+
+/// Switches this test thread to `lang` until the guard drops.
+#[cfg(test)]
+pub fn scoped(lang: Lang) -> impl Drop {
+    struct Restore(Lang);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LANG.set(self.0)
+        }
+    }
+    Restore(TEST_LANG.replace(lang))
+}
+
+/// Texts of the current language.
+pub fn t() -> &'static Text {
+    lang().text()
+}
+
+/// Russian noun form for `n`: one, few, many.
+fn ru_plural(n: usize, [one, few, many]: [&'static str; 3]) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, 11) | (2..=4, 12..=14) => many,
+        (1, _) => one,
+        (2..=4, _) => few,
+        _ => many,
+    }
+}
+
+/// Every interface text. Hints are `key action` pairs separated by three spaces.
+pub struct Text {
+    // Startup.
+    pub need_tg_id: &'static str,
+    pub bad_tg_id: &'static str,
+    pub ask_hash: &'static str,
+    pub ask_phone: &'static str,
+    pub ask_code: &'static str,
+    pub ask_password: &'static str,
+    // Messages and chats.
+    pub forwarded: &'static str,
+    pub photo: &'static str,
+    pub sticker: &'static str,
+    pub file: &'static str,
+    pub poll: &'static str,
+    pub attachment: &'static str,
+    pub unavailable: &'static str,
+    pub event: &'static str,
+    pub you: &'static str,
+    pub unnamed: &'static str,
+    pub reply_to_message: &'static str,
+    /// Formats for dates other than today; today shows the time only.
+    pub short_date: &'static str,
+    pub long_date: &'static str,
+    // Built-in folders.
+    pub all_chats: &'static str,
+    pub unread_folder: &'static str,
+    pub pinned: &'static str,
+    pub private: &'static str,
+    pub groups: &'static str,
+    pub channels: &'static str,
+    pub bots: &'static str,
+    pub archive: &'static str,
+    // Statuses and errors.
+    pub live_lost: &'static str,
+    pub reaction_failed: &'static str,
+    pub folders_unavailable: &'static str,
+    pub thumbnail_only: &'static str,
+    pub photo_failed: &'static str,
+    pub image_too_big: &'static str,
+    pub nothing_to_copy: &'static str,
+    pub copied: &'static str,
+    pub copy_failed: &'static str,
+    #[cfg_attr(test, allow(dead_code))]
+    pub no_clipboard_tool: &'static str,
+    pub tool_failed: &'static str,
+    pub tool_silent: &'static str,
+    pub no_unread: &'static str,
+    pub too_long: &'static str,
+    pub read_failed: &'static str,
+    pub chats_incomplete: &'static str,
+    pub opening_summary: &'static str,
+    pub sending: &'static str,
+    pub refreshing: &'static str,
+    pub sending_reaction: &'static str,
+    pub loading_photo: &'static str,
+    pub check_history: &'static str,
+    pub timed_out: &'static str,
+    // Screen.
+    pub enlarge: &'static str,
+    pub preview: &'static str,
+    pub editor: &'static str,
+    pub reply: &'static str,
+    pub draft_empty: &'static str,
+    pub folders: &'static str,
+    pub chat_search: &'static str,
+    pub no_matches: &'static str,
+    pub chats: &'static str,
+    pub last_message: &'static str,
+    pub folder_stats: fn(usize, usize) -> String,
+    pub no_messages: &'static str,
+    pub no_chats: &'static str,
+    pub typing: &'static str,
+    pub draft: &'static str,
+    pub select_chat: &'static str,
+    pub remove_reaction: &'static str,
+    pub reaction: &'static str,
+    pub write_message: &'static str,
+    pub loading: &'static str,
+    pub first_message: &'static str,
+    pub unread_divider: &'static str,
+    pub new_divider: &'static str,
+    // Hints.
+    pub hint_photo: &'static str,
+    pub hint_chats: &'static str,
+    pub hint_search: &'static str,
+    pub hint_react: &'static str,
+    pub hint_photo_post: &'static str,
+    pub hint_unread: &'static str,
+    pub hint_history: &'static str,
+    pub hint_preview: &'static str,
+    pub hint_editor: &'static str,
+    pub hint_reply: &'static str,
+    pub hint_write: &'static str,
+    // Summaries screen. The prompt, the model output and saved files are not translated.
+    pub summary_title: &'static str,
+    pub risk: &'static str,
+    pub important: &'static str,
+    pub decision: &'static str,
+    pub question: &'static str,
+    pub need_ai_url: &'static str,
+    pub need_ai_model: &'static str,
+    pub bad_ai_url: &'static str,
+    pub bad_ai_model: &'static str,
+    pub api_http: &'static str,
+    pub api_too_big: &'static str,
+    pub api_no_text: &'static str,
+    pub api_empty: &'static str,
+    pub nothing_to_summarize: &'static str,
+    pub no_summary_path: &'static str,
+    /// Saved summary header from its date and model, scope and message count.
+    pub summary_header: fn(&str, bool, usize) -> String,
+    /// No saved summary yet, given the message and character limits.
+    pub no_summary: fn(usize, usize) -> String,
+    /// Consent screen: URL, model, unread only, message and character limits.
+    pub summary_consent: fn(&str, &str, bool, usize, usize) -> String,
+    pub hint_consent: &'static str,
+    pub hint_notice: &'static str,
+    pub hint_summary: &'static str,
+    pub hint_abort: &'static str,
+    pub preparing: &'static str,
+    pub save_failed: &'static str,
+    pub error: &'static str,
+    pub aborted: &'static str,
+}
+
+pub const EN: Text = Text {
+    need_tg_id: "Set TG_ID from my.telegram.org/apps",
+    bad_tg_id: "TG_ID must be the numeric api_id from my.telegram.org/apps",
+    ask_hash: "API hash from my.telegram.org/apps (input hidden): ",
+    ask_phone: "Phone number with country code (input hidden): ",
+    ask_code: "Telegram code: ",
+    ask_password: "2FA password: ",
+    forwarded: "↪ Forwarded",
+    photo: "▧ Photo",
+    sticker: "Sticker",
+    file: "File",
+    poll: "Poll",
+    attachment: "Attachment",
+    unavailable: "Content unavailable",
+    event: "Event",
+    you: "You",
+    unnamed: "Unnamed",
+    reply_to_message: "Reply to a message",
+    short_date: "%b %-d",
+    long_date: "%b %-d %H:%M",
+    all_chats: "All chats",
+    unread_folder: "Unread",
+    pinned: "Pinned",
+    private: "Private",
+    groups: "Groups",
+    channels: "Channels",
+    bots: "Bots",
+    archive: "Archive",
+    live_lost: "No live updates",
+    reaction_failed: "Reaction failed",
+    folders_unavailable: "Telegram folders unavailable · r to retry",
+    thumbnail_only: "Thumbnail only",
+    photo_failed: "Photo failed",
+    image_too_big: "Image limit is 12 MiB",
+    nothing_to_copy: "No text to copy",
+    copied: "Text copied",
+    copy_failed: "Copy failed",
+    no_clipboard_tool: "no wl-copy, xclip, xsel or pbcopy",
+    tool_failed: "failed",
+    tool_silent: "did not respond",
+    no_unread: "No unread messages",
+    too_long: "4096 characters at most",
+    read_failed: "Failed to mark as read",
+    chats_incomplete: "Not all chats loaded",
+    opening_summary: "Opening personal summary…",
+    sending: "Sending…",
+    refreshing: "Refreshing…",
+    sending_reaction: "Sending reaction…",
+    loading_photo: "Loading photo…",
+    check_history: "Check the history before sending again",
+    timed_out: "Timed out",
+    enlarge: "Enlarge window",
+    preview: " Preview ",
+    editor: " Editor ",
+    reply: "↩ Reply · ",
+    draft_empty: "Draft is empty",
+    folders: " Folders ",
+    chat_search: " Chat search ",
+    no_matches: " No matches",
+    chats: " Chats ",
+    last_message: " Last message ",
+    folder_stats: |chats, unread| {
+        let noun = if chats == 1 { "chat" } else { "chats" };
+        format!("{chats} {noun} · {unread} unread")
+    },
+    no_messages: "No messages",
+    no_chats: "No chats",
+    typing: "typing…",
+    draft: "Draft  ",
+    select_chat: "Select a chat",
+    remove_reaction: "✕ remove",
+    reaction: "Reaction ",
+    write_message: "Write a message…",
+    loading: "Loading…",
+    first_message: "Write the first message",
+    unread_divider: " Unread ",
+    new_divider: " New ",
+    hint_photo: "Esc close photo",
+    hint_chats: "f folders   / search   s summary   j/k chats   l open   q quit",
+    hint_search: "↑↓ select   Enter open   Esc back   Ctrl+n/p select",
+    hint_react: "←→ reaction   Enter pick   Esc cancel",
+    hint_photo_post: "Enter photo   i insert   R reply   e react   y copy   s summary   j/k history   h chats   u unread",
+    hint_unread: "u unread   R reply   e react   y copy   s summary   G bottom   j/k history   i insert   h chats",
+    hint_history: "i insert   R reply   e react   y copy   s summary   j/k history   h chats   f folders   / search   r refresh",
+    hint_preview: "↑↓ PgUp/PgDn scroll   F3/Esc edit   Ctrl+E collapse",
+    hint_editor: "F2 send   F3 preview   Enter newline   ↑↓ lines   Ctrl+X no reply   Ctrl+E/Esc collapse",
+    hint_reply: "F2 reply   Enter newline   Ctrl+X no reply   Ctrl+E editor   Esc collapse   Tab chats",
+    hint_write: "F2 send   Enter newline   Ctrl+E editor   Esc collapse   Tab chats",
+    summary_title: " Personal summary  ",
+    risk: "▲ Risk",
+    important: "◆ Important",
+    decision: "✓ Decision",
+    question: "? Question",
+    need_ai_url: "Set TGTUI_AI_URL and TGTUI_AI_MODEL. See the README for an example.",
+    need_ai_model: "Set TGTUI_AI_MODEL",
+    bad_ai_url: "Use a base HTTPS URL without a key or parameters. HTTP is allowed only for localhost.",
+    bad_ai_model: "Check TGTUI_AI_MODEL",
+    api_http: "API returned HTTP",
+    api_too_big: "API response too large",
+    api_no_text: "No text in the API response",
+    api_empty: "Empty API response",
+    nothing_to_summarize: "No text messages available for a summary",
+    no_summary_path: "No path for the summary",
+    summary_header: |head, unread, count| {
+        let scope = if unread { "Unread" } else { "Latest" };
+        let noun = if count == 1 { "message" } else { "messages" };
+        format!("{head}  ·  {scope}  ·  {count} {noun}")
+    },
+    no_summary: |limit, chars| {
+        format!(
+            "No summary yet.\n\nr   Latest messages\nu   Unread\n\nUp to {limit} messages and {chars} characters. The summary stays on this device."
+        )
+    },
+    summary_consent: |url, model, unread, limit, chars| {
+        let scope = if unread { "Unread" } else { "Latest messages" };
+        format!(
+            "{url}\n{model}\n\n{scope} · up to {limit} latest messages, {chars} characters at most.\n\nThe API receives texts and captions with numbered authors. The text may still contain personal data. The provider may keep the request and the response.\n\nThe new summary replaces the previous one on this device only. Nothing is posted to Telegram."
+        )
+    },
+    hint_consent: "y confirm sending to the API   Esc cancel",
+    hint_notice: "Esc back   j/k scroll",
+    hint_summary: "r latest   u unread   j/k scroll   Esc back",
+    hint_abort: "Esc abort",
+    preparing: "Preparing summary…",
+    save_failed: "Could not save the summary",
+    error: "Error",
+    aborted: "Request aborted. Data already sent cannot be recalled.",
+};
+
+pub const RU: Text = Text {
+    need_tg_id: "Задайте TG_ID из my.telegram.org/apps",
+    bad_tg_id: "TG_ID должен быть числовым api_id с my.telegram.org/apps",
+    ask_hash: "API hash с my.telegram.org/apps (ввод скрыт): ",
+    ask_phone: "Телефон с кодом страны (ввод скрыт): ",
+    ask_code: "Код Telegram: ",
+    ask_password: "Пароль 2FA: ",
+    forwarded: "↪ Переслано",
+    photo: "▧ Фото",
+    sticker: "Стикер",
+    file: "Файл",
+    poll: "Опрос",
+    attachment: "Вложение",
+    unavailable: "Содержимое недоступно",
+    event: "Событие",
+    you: "Вы",
+    unnamed: "Без имени",
+    reply_to_message: "Ответ на сообщение",
+    short_date: "%d.%m",
+    long_date: "%d.%m %H:%M",
+    all_chats: "Все чаты",
+    unread_folder: "Непрочитанные",
+    pinned: "Закреплённые",
+    private: "Личные",
+    groups: "Группы",
+    channels: "Каналы",
+    bots: "Боты",
+    archive: "Архив",
+    live_lost: "Нет живых обновлений",
+    reaction_failed: "Ошибка реакции",
+    folders_unavailable: "Папки Telegram недоступны · r повторить",
+    thumbnail_only: "Только миниатюра",
+    photo_failed: "Ошибка фото",
+    image_too_big: "Лимит изображения — 12 МиБ",
+    nothing_to_copy: "Нет текста для копирования",
+    copied: "Текст скопирован",
+    copy_failed: "Ошибка копирования",
+    no_clipboard_tool: "нет wl-copy, xclip, xsel или pbcopy",
+    tool_failed: "не сработал",
+    tool_silent: "не ответил",
+    no_unread: "Нет непрочитанных сообщений",
+    too_long: "Максимум 4096 символов",
+    read_failed: "Ошибка отметки прочтения",
+    chats_incomplete: "Не все чаты загружены",
+    opening_summary: "Открываю личную сводку…",
+    sending: "Отправка…",
+    refreshing: "Обновление…",
+    sending_reaction: "Отправка реакции…",
+    loading_photo: "Загрузка фото…",
+    check_history: "Проверьте историю перед повторной отправкой",
+    timed_out: "Время ожидания истекло",
+    enlarge: "Увеличьте окно",
+    preview: " Предпросмотр ",
+    editor: " Редактор ",
+    reply: "↩ Ответ · ",
+    draft_empty: "Черновик пуст",
+    folders: " Папки ",
+    chat_search: " Поиск чатов ",
+    no_matches: " Нет совпадений",
+    chats: " Чаты ",
+    last_message: " Последнее сообщение ",
+    folder_stats: |chats, unread| {
+        let noun = ru_plural(chats, ["чат", "чата", "чатов"]);
+        format!("{chats} {noun} · {unread} непрочит.")
+    },
+    no_messages: "Нет сообщений",
+    no_chats: "Нет чатов",
+    typing: "печатает…",
+    draft: "Черновик  ",
+    select_chat: "Выберите чат",
+    remove_reaction: "✕ убрать",
+    reaction: "Реакция ",
+    write_message: "Написать сообщение…",
+    loading: "Загрузка…",
+    first_message: "Напишите первое сообщение",
+    unread_divider: " Непрочитанные ",
+    new_divider: " Новые ",
+    hint_photo: "Esc закрыть фото",
+    hint_chats: "f папки   / поиск   s сводка   j/k чаты   l открыть   q выход",
+    hint_search: "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
+    hint_react: "←→ реакция   Enter выбрать   Esc отмена",
+    hint_photo_post: "Enter фото   i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   u непрочитанные",
+    hint_unread: "u непрочитанные   R ответить   e реакция   y копия   s сводка   G вниз   j/k история   i ввод   h чаты",
+    hint_history: "i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   f папки   / поиск   r обновить",
+    hint_preview: "↑↓ PgUp/PgDn прокрутка   F3/Esc править   Ctrl+E свернуть",
+    hint_editor: "F2 отправить   F3 просмотр   Enter строка   ↑↓ строки   Ctrl+X без ответа   Ctrl+E/Esc свернуть",
+    hint_reply: "F2 ответить   Enter строка   Ctrl+X без ответа   Ctrl+E редактор   Esc свернуть   Tab чаты",
+    hint_write: "F2 отправить   Enter строка   Ctrl+E редактор   Esc свернуть   Tab чаты",
+    summary_title: " Личная сводка  ",
+    risk: "▲ Риск",
+    important: "◆ Важно",
+    decision: "✓ Решение",
+    question: "? Вопрос",
+    need_ai_url: "Задайте TGTUI_AI_URL и TGTUI_AI_MODEL. Пример в README.",
+    need_ai_model: "Задайте TGTUI_AI_MODEL",
+    bad_ai_url: "Нужен базовый HTTPS URL без ключа и параметров. HTTP разрешён только для localhost.",
+    bad_ai_model: "Проверьте TGTUI_AI_MODEL",
+    api_http: "API вернул HTTP",
+    api_too_big: "Слишком большой ответ API",
+    api_no_text: "Нет текста в ответе API",
+    api_empty: "Пустой ответ API",
+    nothing_to_summarize: "Нет доступных текстовых сообщений для сводки",
+    no_summary_path: "Нет пути для сводки",
+    summary_header: |head, unread, count| {
+        let scope = if unread {
+            "Непрочитанные"
+        } else {
+            "Последние"
+        };
+        format!("{head}  ·  {scope}  ·  сообщений {count}")
+    },
+    no_summary: |limit, chars| {
+        format!(
+            "Сводки пока нет.\n\nr   Последние сообщения\nu   Непрочитанные\n\nДо {limit} сообщений и {chars} символов. Сводка останется на этом устройстве."
+        )
+    },
+    summary_consent: |url, model, unread, limit, chars| {
+        let scope = if unread {
+            "Непрочитанные"
+        } else {
+            "Последние сообщения"
+        };
+        format!(
+            "{url}\n{model}\n\n{scope} · до {limit} последних сообщений, максимум {chars} символов.\n\nAPI получит тексты и подписи с номерами авторов. В тексте могут остаться личные данные. Провайдер может сохранить запрос и ответ.\n\nГотовая сводка заменит предыдущую только на этом устройстве. В Telegram ничего не публикуется."
+        )
+    },
+    hint_consent: "y подтвердить передачу в API   Esc отменить",
+    hint_notice: "Esc назад   j/k прокрутка",
+    hint_summary: "r последние   u непрочитанные   j/k прокрутка   Esc назад",
+    hint_abort: "Esc прервать",
+    preparing: "Готовлю сводку…",
+    save_failed: "Не удалось сохранить сводку",
+    error: "Ошибка",
+    aborted: "Запрос прерван. Уже переданные данные отозвать нельзя.",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_names() {
+        for ru in [
+            "ru",
+            "RU",
+            "ru_RU.UTF-8",
+            "ru-RU",
+            "ru_UA",
+            "ru@latin",
+            " ru_RU ",
+        ] {
+            assert_eq!(Lang::parse(ru), Lang::Ru, "{ru}");
+        }
+        for en in [
+            "en_US.UTF-8",
+            "C",
+            "POSIX",
+            "C.UTF-8",
+            "rus",
+            "uk_UA",
+            "de-RU",
+        ] {
+            assert_eq!(Lang::parse(en), Lang::En, "{en}");
+        }
+    }
+
+    #[test]
+    fn locale_precedence() {
+        let detect = |vars: &[(&str, &str)]| {
+            Lang::detect(|name| {
+                (vars.iter())
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(detect(&[]), Lang::En);
+        assert_eq!(detect(&[("LANG", "ru_RU.UTF-8")]), Lang::Ru);
+        assert_eq!(
+            detect(&[("LC_MESSAGES", "ru"), ("LANG", "en_US")]),
+            Lang::Ru
+        );
+        assert_eq!(
+            detect(&[("LC_ALL", "C"), ("LC_MESSAGES", "ru_RU")]),
+            Lang::En
+        );
+        assert_eq!(detect(&[("LC_ALL", "ru-RU"), ("LANG", "C")]), Lang::Ru);
+        let all = [("LC_ALL", "ru_RU"), ("LC_MESSAGES", "ru"), ("LANG", "ru")];
+        assert_eq!(
+            detect(&[[("TGTUI_LANG", "en")].as_slice(), &all].concat()),
+            Lang::En
+        );
+        assert_eq!(detect(&[("TGTUI_LANG", "ru"), ("LC_ALL", "C")]), Lang::Ru);
+        // Empty values are skipped, not taken as English.
+        let empty = [("TGTUI_LANG", ""), ("LC_ALL", " "), ("LC_MESSAGES", "")];
+        assert_eq!(
+            detect(&[empty.as_slice(), &[("LANG", "ru_RU")]].concat()),
+            Lang::Ru
+        );
+        assert_eq!(detect(&[("LANG", "POSIX")]), Lang::En);
+    }
+
+    #[test]
+    fn plurals_and_hints() {
+        let stats = |lang: Lang, n| (lang.text().folder_stats)(n, 0);
+        assert_eq!(stats(Lang::Ru, 1), "1 чат · 0 непрочит.");
+        assert_eq!(stats(Lang::Ru, 3), "3 чата · 0 непрочит.");
+        assert_eq!(stats(Lang::Ru, 11), "11 чатов · 0 непрочит.");
+        assert_eq!(stats(Lang::Ru, 21), "21 чат · 0 непрочит.");
+        assert_eq!(stats(Lang::En, 1), "1 chat · 0 unread");
+        assert_eq!(stats(Lang::En, 5), "5 chats · 0 unread");
+        // The footer splits hints into `key action` pairs.
+        for text in [&EN, &RU] {
+            for hint in [
+                text.hint_photo,
+                text.hint_chats,
+                text.hint_search,
+                text.hint_react,
+                text.hint_photo_post,
+                text.hint_unread,
+                text.hint_history,
+                text.hint_preview,
+                text.hint_editor,
+                text.hint_reply,
+                text.hint_write,
+            ] {
+                assert!(hint.split("   ").all(|pair| pair.split_once(' ').is_some()));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_warning_fits() {
+        // The app shows it below 16 columns.
+        for text in [&EN, &RU] {
+            assert!(text.enlarge.chars().count() <= 14, "{}", text.enlarge);
+        }
+    }
+
+    #[test]
+    fn test_threads_switch_language() {
+        assert_eq!(lang(), Lang::Ru);
+        {
+            let _en = scoped(Lang::En);
+            assert_eq!(t().you, "You");
+        }
+        assert_eq!(t().you, "Вы");
+    }
+}

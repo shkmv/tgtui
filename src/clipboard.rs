@@ -1,5 +1,6 @@
 //! Copying text through the session's clipboard tool, fed via stdin without a shell.
 
+use crate::i18n::t;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -34,7 +35,7 @@ pub fn copy(text: &str) -> Result<(), String> {
             result => return result.map_err(|e| e.to_string()),
         }
     }
-    Err("нет wl-copy, xclip, xsel или pbcopy".into())
+    Err(t().no_clipboard_tool.into())
 }
 
 #[cfg(test)]
@@ -64,7 +65,7 @@ fn run(tool: &[&str], text: &str, wait: Duration) -> io::Result<()> {
     // A separate writer cannot block us: killing a stuck tool breaks the pipe.
     std::thread::spawn(move || tx.send(stdin.write_all(text.as_bytes())));
     let deadline = Instant::now() + wait;
-    let failed = || io::Error::other(format!("{} не сработал", tool[0]));
+    let failed = || io::Error::other(format!("{} {}", tool[0], t().tool_failed));
     loop {
         if let Some(status) = child.try_wait()? {
             let written = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -76,7 +77,7 @@ fn run(tool: &[&str], text: &str, wait: Duration) -> io::Result<()> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::other(format!("{} не ответил", tool[0])));
+            return Err(io::Error::other(format!("{} {}", tool[0], t().tool_silent)));
         }
         std::thread::sleep(Duration::from_millis(10));
     }

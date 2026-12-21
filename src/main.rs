@@ -1,5 +1,6 @@
 mod clipboard;
 mod folders;
+mod i18n;
 mod photo;
 mod picker;
 mod summary;
@@ -24,6 +25,7 @@ use grammers_session::{
     types::{PeerId, PeerKind, PeerRef},
     updates::UpdatesLike,
 };
+use i18n::t;
 use ratatui::DefaultTerminal;
 use std::{
     collections::{HashMap, HashSet},
@@ -48,8 +50,9 @@ fn data_dir() -> Result<PathBuf> {
 
 async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
     let id: i32 = env::var("TG_ID")
-        .map_err(|_| "Задайте TG_ID из my.telegram.org/apps")?
-        .parse()?;
+        .map_err(|_| t().need_tg_id)?
+        .parse()
+        .map_err(|_| t().bad_tg_id)?;
     let dir = data_dir()?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -67,14 +70,14 @@ async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
     if !client.is_authorized().await? {
         let hash = match env::var("TG_HASH") {
             Ok(hash) => hash,
-            Err(_) => rpassword::prompt_password("API hash с my.telegram.org/apps (ввод скрыт): ")?,
+            Err(_) => rpassword::prompt_password(t().ask_hash)?,
         };
-        let phone = rpassword::prompt_password("Телефон с кодом страны (ввод скрыт): ")?;
+        let phone = rpassword::prompt_password(t().ask_phone)?;
         let token = client.request_login_code(phone.trim(), hash.trim()).await?;
-        let code = rpassword::prompt_password("Код Telegram: ")?;
+        let code = rpassword::prompt_password(t().ask_code)?;
         match client.sign_in(&token, code.trim()).await {
             Err(SignInError::PasswordRequired(token)) => {
-                let password = rpassword::prompt_password("Пароль 2FA: ")?;
+                let password = rpassword::prompt_password(t().ask_password)?;
                 client.check_password(token, password).await?;
             }
             result => {
@@ -202,8 +205,8 @@ fn forward_label(mut m: Message) -> Option<String> {
     }
     let source = source.or(header.post_author).or(header.saved_from_name);
     Some(match source {
-        Some(s) if !s.trim().is_empty() => format!("↪ Переслано · {}", clean(&s)),
-        _ => "↪ Переслано".into(),
+        Some(s) if !s.trim().is_empty() => format!("{} · {}", t().forwarded, clean(&s)),
+        _ => t().forwarded.into(),
     })
 }
 
@@ -259,18 +262,19 @@ struct Post {
 impl From<Message> for Post {
     fn from(m: Message) -> Self {
         let media = m.media();
+        let t = t();
         let mut text = match &media {
-            Some(media) if photo::supported(media) => "▧ Фото  ".to_owned(),
+            Some(media) if photo::supported(media) => format!("{}  ", t.photo),
             Some(Media::WebPage(_)) | None if !m.text().is_empty() => String::new(),
-            Some(Media::Sticker(s)) => format!("Стикер  {}  ", clean(s.emoji())),
-            Some(Media::Document(d)) => clean(d.name().unwrap_or("Файл")),
+            Some(Media::Sticker(s)) => format!("{}  {}  ", t.sticker, clean(s.emoji())),
+            Some(Media::Document(d)) => clean(d.name().unwrap_or(t.file)),
             Some(Media::Poll(p)) => {
                 let tl::enums::TextWithEntities::Entities(question) = p.question();
-                format!("Опрос  {}", clean(&question.text))
+                format!("{}  {}", t.poll, clean(&question.text))
             }
-            Some(_) => "Вложение  ".to_owned(),
-            None if m.forward_header().is_some() => "Содержимое недоступно".to_owned(),
-            None => "Событие".to_owned(),
+            Some(_) => format!("{}  ", t.attachment),
+            None if m.forward_header().is_some() => t.unavailable.to_owned(),
+            None => t.event.to_owned(),
         };
         if !text.is_empty() && !text.ends_with(' ') && !m.text().is_empty() {
             text.push('\n');
@@ -280,7 +284,7 @@ impl From<Message> for Post {
             id: m.id(),
             reply: reply_target(&m),
             sender: if m.outgoing() {
-                "Вы".into()
+                t.you.into()
             } else {
                 m.sender().map(name).unwrap_or_default()
             },
@@ -450,7 +454,7 @@ impl Chat {
             info,
             peer,
             title: if title.trim().is_empty() {
-                "Без имени".into()
+                t().unnamed.into()
             } else {
                 title
             },
@@ -532,8 +536,6 @@ const TYPING: Duration = Duration::from_secs(6);
 const THROTTLE: Duration = Duration::from_millis(250);
 /// Shortest pause between two bells, however many messages arrive.
 const BELL_GAP: Duration = Duration::from_secs(2);
-/// Status shown while the live stream is down.
-const LOST: &str = "Нет живых обновлений";
 /// Ctrl+X drops the reply target and keeps the text.
 const UNREPLY: K = K::Char('\u{18}');
 /// Ctrl+E opens or collapses the popup editor in INSERT.
@@ -908,7 +910,7 @@ impl App {
     fn live(&mut self, event: Live, now: Instant) -> bool {
         let open = self.index().map(|i| self.chats[i].peer.id);
         if !matches!(event, Live::Lost(_)) && std::mem::take(&mut self.lost) {
-            if self.status.starts_with(LOST) {
+            if self.status.starts_with(t().live_lost) {
                 self.status.clear()
             }
             // Events missed during the outage arrive with the next list reload.
@@ -972,7 +974,7 @@ impl App {
             }
             Live::Lost(e) => {
                 if !self.lost {
-                    self.status = format!("{LOST} · {e}");
+                    self.status = format!("{} · {e}", t().live_lost);
                 }
                 self.lost = true;
                 false
@@ -1119,7 +1121,8 @@ impl App {
                         .map(|e| vec![tl::types::ReactionEmoji { emoticon: e.into() }.into()]),
                 };
                 // On failure the picker stays open for another try.
-                (client.invoke(&request).await).map_err(|e| format!("Ошибка реакции · {e}"))?;
+                (client.invoke(&request).await)
+                    .map_err(|e| format!("{} · {e}", t().reaction_failed))?;
                 self.reacted(peer.id, msg, emoji);
             }
             _ => {}
@@ -1258,7 +1261,7 @@ impl App {
             Ok(Ok(tl::enums::messages::DialogFilters::Filters(data))) => {
                 self.filters = data.filters
             }
-            _ => self.status = "Папки Telegram недоступны · r повторить".into(),
+            _ => self.status = t().folders_unavailable.into(),
         }
         if let Some(job) = self.more.take() {
             job.abort()
@@ -1276,7 +1279,7 @@ impl App {
         }
         Ok(())
     }
-    /// Opens chat `i` in "Все чаты", where live sync may have moved it.
+    /// Opens chat `i` in the all chats folder, where live sync may have moved it.
     fn show_in_all(&mut self, i: usize) {
         self.folder = 0;
         self.first = 0;
@@ -1479,9 +1482,9 @@ impl App {
                             Err(e) => {
                                 self.image = posts[self.selected].preview.clone();
                                 self.status = if self.image.is_some() {
-                                    format!("Только миниатюра · {e}")
+                                    format!("{} · {e}", t().thumbnail_only)
                                 } else {
-                                    format!("Ошибка фото · {e}")
+                                    format!("{} · {e}", t().photo_failed)
                                 };
                             }
                         }
@@ -1515,11 +1518,11 @@ impl App {
                     if let Some(post) = self.posts.as_ref().and_then(|p| p.get(self.selected)) =>
                 {
                     self.status = if post.source.trim().is_empty() {
-                        "Нет текста для копирования".into()
+                        t().nothing_to_copy.into()
                     } else {
                         match clipboard::copy(&post.source) {
-                            Ok(()) => "Текст скопирован".into(),
-                            Err(e) => format!("Ошибка копирования · {e}"),
+                            Ok(()) => t().copied.into(),
+                            Err(e) => format!("{} · {e}", t().copy_failed),
                         }
                     }
                 }
@@ -1537,7 +1540,7 @@ impl App {
                     } else if self.chats[index.unwrap()].unread > 0 {
                         self.jump(Load::Open);
                     } else {
-                        self.status = "Нет непрочитанных сообщений".into();
+                        self.status = t().no_unread.into();
                     }
                 }
                 _ => self.navigate(key),
@@ -1568,7 +1571,7 @@ impl App {
             return Ok(());
         }
         if chat.draft.text.chars().count() > 4096 {
-            return Err("Максимум 4096 символов".into());
+            return Err(t().too_long.into());
         }
         let message = InputMessage::new()
             .text(chat.draft.text.clone())
@@ -1672,7 +1675,7 @@ impl App {
                     match reading.take().unwrap().await? {
                         Ok(receipt) => self.confirm_read(receipt),
                         Err(e) => {
-                            self.status = format!("Ошибка отметки прочтения · {e}");
+                            self.status = format!("{} · {e}", t().read_failed);
                             retry = Instant::now() + Duration::from_secs(10);
                         }
                     }
@@ -1700,7 +1703,7 @@ impl App {
                         }
                         Err(e) => {
                             self.stale |= silent;
-                            self.status = format!("Не все чаты загружены · {e}")
+                            self.status = format!("{} · {e}", t().chats_incomplete)
                         }
                         _ => {}
                     }
@@ -1789,7 +1792,7 @@ impl App {
                 && self.react.is_none()
                 && let Some(i) = self.index()
             {
-                self.status = "Открываю личную сводку…".into();
+                self.status = t().opening_summary.into();
                 terminal.draw(|f| self.draw(f))?;
                 self.status = match summary::open(
                     terminal,
@@ -1813,11 +1816,11 @@ impl App {
                 && matches!(key, K::Char('r') | K::F(5));
             if self.image.is_none() {
                 self.status = if sending {
-                    "Отправка…"
+                    t().sending
                 } else if refresh {
-                    "Обновление…"
+                    t().refreshing
                 } else if self.react.is_some() && key == K::Enter {
-                    "Отправка реакции…"
+                    t().sending_reaction
                 } else if self.focus == Focus::History
                     && key == K::Enter
                     && self
@@ -1826,7 +1829,7 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some())
                 {
-                    "Загрузка фото…"
+                    t().loading_photo
                 } else {
                     ""
                 }
@@ -1840,9 +1843,9 @@ impl App {
                 Ok(Err(e)) => self.status = e.to_string(),
                 Err(_) => {
                     self.status = if sending {
-                        "Проверьте историю перед повторной отправкой"
+                        t().check_history
                     } else {
-                        "Время ожидания истекло"
+                        t().timed_out
                     }
                     .into()
                 }
@@ -1864,6 +1867,7 @@ impl App {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
+    i18n::init();
     let (client, updates) = login().await?;
     // Fetched once so saved summaries open offline.
     let summaries = data_dir()?

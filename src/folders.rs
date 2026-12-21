@@ -1,4 +1,4 @@
-use crate::{Chat, Peer, PeerRef, clean, tl};
+use crate::{Chat, Peer, PeerRef, clean, i18n::t, tl};
 use grammers_session::types::PeerId;
 use tl::enums::{DialogFilter, InputPeer, TextWithEntities};
 
@@ -113,7 +113,7 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
         let top = chat.info.pinned && !chat.info.archived;
         std::cmp::Reverse(if top { u64::MAX } else { chat.bumped })
     });
-    add(0, "Все чаты", order.clone());
+    add(0, t().all_chats, order.clone());
     let saved = chats.iter().find(|c| c.info.saved).map(|c| c.peer.id);
     for filter in filters {
         let (id, TextWithEntities::Entities(title), pins, include, exclude) = match filter {
@@ -154,15 +154,15 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
     }
     type Group = (&'static str, fn(&Chat) -> bool);
     let groups: [Group; 7] = [
-        ("Непрочитанные", Chat::unread),
-        ("Закреплённые", |c| c.info.pinned),
-        ("Личные", |c| {
+        (t().unread_folder, Chat::unread),
+        (t().pinned, |c| c.info.pinned),
+        (t().private, |c| {
             matches!(c.info.kind, Kind::Contact | Kind::Private)
         }),
-        ("Группы", |c| c.info.kind == Kind::Group),
-        ("Каналы", |c| c.info.kind == Kind::Channel),
-        ("Боты", |c| c.info.kind == Kind::Bot),
-        ("Архив", |c| c.info.archived),
+        (t().groups, |c| c.info.kind == Kind::Group),
+        (t().channels, |c| c.info.kind == Kind::Channel),
+        (t().bots, |c| c.info.kind == Kind::Bot),
+        (t().archive, |c| c.info.archived),
     ];
     for (n, (title, predicate)) in groups.into_iter().enumerate() {
         let rows: Vec<_> = order

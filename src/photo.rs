@@ -38,7 +38,7 @@ pub async fn load(client: &Client, media: Media) -> super::Result<DynamicImage> 
     let mut bytes = Vec::new();
     while let Some(chunk) = chunks.next().await? {
         if bytes.len() + chunk.len() > MAX {
-            return Err("Лимит изображения — 12 МиБ".into());
+            return Err(crate::i18n::t().image_too_big.into());
         }
         bytes.extend(chunk);
     }

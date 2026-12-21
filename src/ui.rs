@@ -1,4 +1,4 @@
-use super::{App, Draft, Focus, Post, REACTIONS, clean, photo, quote, theme::Palette};
+use super::{App, Draft, Focus, Post, REACTIONS, clean, i18n::t, photo, quote, theme::Palette};
 use ratatui::{
     prelude::*,
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
@@ -40,11 +40,14 @@ fn date(t: jiff::Timestamp, today: jiff::civil::Date, older: &str) -> String {
         .to_string()
 }
 
+/// Saved summary with highlighted markers. The markers and the header come from the
+/// prompt and saved files, which stay Russian, so only the shown labels are translated.
 pub fn summary_text(content: &str) -> Text<'_> {
     let mut lines = Vec::new();
     for (i, raw) in content.lines().enumerate() {
         if i == 0 && raw.contains("  ·  сообщений ") {
-            lines.push(Line::from(raw).fg(pal().dim));
+            let line = summary_header(raw).map_or_else(|| Line::from(raw), Line::from);
+            lines.push(line.fg(pal().dim));
             continue;
         }
         let trimmed = raw.trim_start();
@@ -54,10 +57,10 @@ pub fn summary_text(content: &str) -> Text<'_> {
             continue;
         };
         let (label, color) = match tag {
-            "Риск" => ("▲ Риск", pal().warning),
-            "Важно" => ("◆ Важно", pal().amber),
-            "Решение" => ("✓ Решение", pal().mint),
-            "Вопрос" => ("? Вопрос", pal().blue),
+            "Риск" => (t().risk, pal().warning),
+            "Важно" => (t().important, pal().amber),
+            "Решение" => (t().decision, pal().mint),
+            "Вопрос" => (t().question, pal().blue),
             "Инфо" => ("•", pal().dim),
             _ => {
                 lines.push(Line::from(raw));
@@ -95,6 +98,20 @@ pub fn summary_text(content: &str) -> Text<'_> {
     Text::from(lines)
 }
 
+/// The saved Russian header in the interface language, or `None` if it is not one
+/// written by `summary::generate`, so unknown text is shown as is.
+fn summary_header(raw: &str) -> Option<String> {
+    let (rest, count) = raw.rsplit_once("  ·  сообщений ")?;
+    let count = count.parse().ok()?;
+    let (head, scope) = rest.rsplit_once("  ·  ")?;
+    let unread = match scope {
+        "Непрочитанные" => true,
+        "Последние" => false,
+        _ => return None,
+    };
+    Some((t().summary_header)(head, unread, count))
+}
+
 pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll: &mut u16) {
     let area = f.area();
     fill(f, area, pal().base);
@@ -107,7 +124,7 @@ pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll
     .areas(panel);
     f.render_widget(
         Line::from(vec![
-            " Личная сводка  ".fg(pal().base).bg(pal().mint).bold(),
+            t().summary_title.fg(pal().base).bg(pal().mint).bold(),
             format!("  {title}").bold(),
         ]),
         header,
@@ -132,7 +149,7 @@ impl App {
         let area = f.area();
         fill(f, area, pal().base);
         if area.height < 5 || area.width < 16 {
-            return center(f, area, "Увеличьте окно");
+            return center(f, area, t().enlarge);
         }
         let [main, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
@@ -184,13 +201,14 @@ impl App {
         ])
         .areas(footer);
         f.render_widget(mode.fg(pal().base).bg(color).bold(), label);
+        let t = t();
         let help = if self.image.is_some() {
-            "Esc закрыть фото"
+            t.hint_photo
         } else {
             match self.focus {
-                Focus::Chats => "f папки   / поиск   s сводка   j/k чаты   l открыть   q выход",
-                Focus::Search => "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
-                Focus::History if self.react.is_some() => "←→ реакция   Enter выбрать   Esc отмена",
+                Focus::Chats => t.hint_chats,
+                Focus::Search => t.hint_search,
+                Focus::History if self.react.is_some() => t.hint_react,
                 Focus::History
                     if self
                         .posts
@@ -198,30 +216,22 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some()) =>
                 {
-                    "Enter фото   i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   u непрочитанные"
+                    t.hint_photo_post
                 }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
-                    "u непрочитанные   R ответить   e реакция   y копия   s сводка   G вниз   j/k история   i ввод   h чаты"
+                    t.hint_unread
                 }
-                Focus::History => {
-                    "i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
-                }
-                Focus::Write if self.markdown => {
-                    "↑↓ PgUp/PgDn прокрутка   F3/Esc править   Ctrl+E свернуть"
-                }
-                Focus::Write if self.editor => {
-                    "F2 отправить   F3 просмотр   Enter строка   ↑↓ строки   Ctrl+X без ответа   Ctrl+E/Esc свернуть"
-                }
+                Focus::History => t.hint_history,
+                Focus::Write if self.markdown => t.hint_preview,
+                Focus::Write if self.editor => t.hint_editor,
                 Focus::Write
                     if self
                         .index()
                         .is_some_and(|i| self.chats[i].draft.reply.is_some()) =>
                 {
-                    "F2 ответить   Enter строка   Ctrl+X без ответа   Ctrl+E редактор   Esc свернуть   Tab чаты"
+                    t.hint_reply
                 }
-                Focus::Write => {
-                    "F2 отправить   Enter строка   Ctrl+E редактор   Esc свернуть   Tab чаты"
-                }
+                Focus::Write => t.hint_write,
             }
         };
         if !self.status.is_empty() {
@@ -263,9 +273,9 @@ impl App {
             .border_style(Style::new().fg(pal().blue))
             .title(
                 if self.markdown {
-                    " Предпросмотр "
+                    t().preview
                 } else {
-                    " Редактор "
+                    t().editor
                 }
                 .fg(pal().blue)
                 .bold(),
@@ -283,7 +293,7 @@ impl App {
         ])
         .areas(inner);
         if let Some((_, preview)) = reply {
-            let label = vec!["↩ Ответ · ".fg(pal().blue), preview.as_str().fg(pal().dim)];
+            let label = vec![t().reply.fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), replying);
         }
         if text.is_empty() {
@@ -292,7 +302,7 @@ impl App {
         self.editor_width = text.width;
         if self.markdown {
             if draft.text.trim().is_empty() {
-                return center(f, text, "Черновик пуст");
+                return center(f, text, t().draft_empty);
             }
             let preview = Paragraph::new(markdown::lines(&draft.text)).wrap(Wrap { trim: false });
             let bottom = preview
@@ -350,9 +360,9 @@ impl App {
             .bg(pal().panel)
             .title(
                 if picker.folders {
-                    " Папки "
+                    t().folders
                 } else {
-                    " Поиск чатов "
+                    t().chat_search
                 }
                 .bold()
                 .fg(pal().blue),
@@ -380,7 +390,7 @@ impl App {
         let gap = if inner.height > 5 { 2 } else { 1 };
         let rows = usize::from(inner.height - gap);
         if picker.hits.is_empty() {
-            f.render_widget(" Нет совпадений".fg(pal().dim), row(inner, gap));
+            f.render_widget(t().no_matches.fg(pal().dim), row(inner, gap));
             return;
         }
         let start = picker
@@ -429,9 +439,9 @@ impl App {
             .border_style(pal().dim)
             .title(
                 if picker.folders {
-                    " Чаты "
+                    t().chats
                 } else {
-                    " Последнее сообщение "
+                    t().last_message
                 }
                 .fg(pal().dim),
             );
@@ -440,7 +450,7 @@ impl App {
         if picker.folders {
             let folder = &self.folders[index];
             f.render_widget(
-                format!("{} чатов · {} непрочит.", folder.rows.len(), folder.unread).fg(pal().blue),
+                (t().folder_stats)(folder.rows.len(), folder.unread).fg(pal().blue),
                 row(content, 0),
             );
             for (line, &i) in content.rows().skip(2).zip(&folder.rows) {
@@ -461,9 +471,9 @@ impl App {
             return;
         }
         let Some(post) = &chat.last else {
-            return center(f, content, "Нет сообщений");
+            return center(f, content, t().no_messages);
         };
-        let stamp = date(post.date, jiff::Zoned::now().date(), "%d.%m");
+        let stamp = date(post.date, jiff::Zoned::now().date(), t().short_date);
         let meta = if post.sender == chat.title || post.sender.is_empty() {
             stamp
         } else {
@@ -503,7 +513,7 @@ impl App {
         );
         f.render_widget(count.fg(pal().dim), total);
         if folder.rows.is_empty() {
-            return center(f, r, "Нет чатов");
+            return center(f, r, t().no_chats);
         }
         let height = if r.height >= 18 { 3 } else { 2 };
         let count = ((r.height - 3) / height).max(1) as usize;
@@ -532,7 +542,7 @@ impl App {
             let time = chat
                 .last
                 .as_ref()
-                .map(|p| date(p.date, today, "%d.%m"))
+                .map(|p| date(p.date, today, t().short_date))
                 .unwrap_or_default();
             let top = pad(row(item, 0), 2);
             let [title, stamp] =
@@ -558,11 +568,11 @@ impl App {
                 f.render_widget(badge.fg(pal().base).bg(pal().blue).bold(), badge_area)
             }
             if self.typing.contains_key(&chat.peer.id) {
-                f.render_widget("печатает…".fg(pal().mint).italic(), preview)
+                f.render_widget(t().typing.fg(pal().mint).italic(), preview)
             } else if !chat.draft.text.is_empty() {
                 f.render_widget(
                     Line::from(vec![
-                        "Черновик  ".fg(pal().amber),
+                        t().draft.fg(pal().amber),
                         clean(&chat.draft.text).fg(muted),
                     ]),
                     preview,
@@ -573,7 +583,12 @@ impl App {
                     spans.extend([mark, " ".into()])
                 }
                 spans.extend([
-                    if post.out { "Вы  " } else { "" }.fg(pal().mint),
+                    if post.out {
+                        format!("{}  ", t().you)
+                    } else {
+                        String::new()
+                    }
+                    .fg(pal().mint),
                     if post.forward.is_some() { "↪ " } else { "" }.fg(pal().amber),
                     clean(&post.text).fg(muted),
                 ]);
@@ -584,7 +599,7 @@ impl App {
 
     fn thread(&mut self, f: &mut Frame, r: Rect) {
         let Some(i) = self.index() else {
-            return center(f, r, "Выберите чат");
+            return center(f, r, t().select_chat);
         };
         let chat = &self.chats[i];
         let focused = matches!(self.focus, Focus::History | Focus::Write);
@@ -605,12 +620,12 @@ impl App {
         ])
         .areas(r);
         if let Some((_, preview)) = reply {
-            let label = vec!["↩ Ответ · ".fg(pal().blue), preview.as_str().fg(pal().dim)];
+            let label = vec![t().reply.fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), pad(replying, 3));
         }
         if let Some(react) = &self.react {
             let remove = if picking.width >= 52 {
-                "✕ убрать"
+                t().remove_reaction
             } else {
                 "✕"
             };
@@ -626,7 +641,7 @@ impl App {
                 .collect();
             let area = pad(picking, 3);
             let room = usize::from(area.width);
-            let label = "Реакция ".fg(pal().blue);
+            let label = t().reaction.fg(pal().blue);
             let mut spans = Vec::new();
             if label.width() + chips.iter().map(Span::width).sum::<usize>() <= room {
                 spans.push(label)
@@ -653,7 +668,7 @@ impl App {
                     .fg(if focused { pal().blue } else { pal().text }),
             ];
         if self.typing.contains_key(&chat.peer.id) {
-            title.push("  печатает…".fg(pal().mint).italic())
+            title.push(format!("  {}", t().typing).fg(pal().mint).italic())
         }
         f.render_widget(Line::from(title), pad(row(head, 1), 2));
         let read_out = chat.private().then_some(chat.read_out);
@@ -662,7 +677,7 @@ impl App {
         f.render_widget(" ›".fg(pal().blue), field);
         let text = pad(field, 3);
         if !writing && chat.draft.text.is_empty() {
-            f.render_widget("Написать сообщение…".fg(pal().dim), text);
+            f.render_widget(t().write_message.fg(pal().dim), text);
         } else {
             let offset = (y + 1).saturating_sub(usize::from(text.height));
             let visible = lines
@@ -677,10 +692,10 @@ impl App {
             }
         }
         let Some(posts) = &self.posts else {
-            return center(f, body, "Загрузка…");
+            return center(f, body, t().loading);
         };
         if posts.is_empty() {
-            return center(f, body, "Напишите первое сообщение");
+            return center(f, body, t().first_message);
         }
         if body.is_empty() {
             return;
@@ -694,7 +709,7 @@ impl App {
         for (idx, post) in posts.iter().enumerate().skip(self.bottom) {
             let reply = post.reply.map(|target| {
                 let found = target.and_then(|id| posts.iter().find(|p| p.id == id));
-                found.map_or_else(|| "Ответ на сообщение".into(), quote)
+                found.map_or_else(|| t().reply_to_message.into(), quote)
             });
             let (msg, w, h) = bubble(post, reply, body.width, today, read_out);
             cards.push((msg, w, h));
@@ -761,9 +776,9 @@ impl App {
             }
             if divider && y > body.y {
                 let label = if body.width >= 20 {
-                    " Непрочитанные "
+                    t().unread_divider
                 } else {
-                    " Новые "
+                    t().new_divider
                 };
                 let area = Rect::new(body.x, y - 1, body.width, 1);
                 f.render_widget("─".repeat(body.width.into()).fg(pal().blue), area);
@@ -787,9 +802,10 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
     }
     if let Some(preview) = &post.preview {
         lines.extend(photo::lines(preview, width.min(38), height));
-        let caption = post.text.strip_prefix("▧ Фото  ").unwrap_or(&post.text);
+        // The picture replaces the media label in `text`, so only the caption follows.
+        let caption: String = post.source.chars().filter(crate::printable).collect();
         if !caption.is_empty() {
-            lines.extend(markdown::lines(caption))
+            lines.extend(markdown::lines(&caption))
         }
     } else {
         lines.extend(markdown::lines(&post.text));
@@ -829,7 +845,7 @@ fn bubble(
     today: jiff::civil::Date,
     read_out: Option<i32>,
 ) -> (Paragraph<'_>, u16, u16) {
-    let stamp = date(post.date, today, "%d.%m %H:%M");
+    let stamp = date(post.date, today, t().long_date);
     let mut header = vec![
         post.sender
             .as_str()
@@ -1082,6 +1098,7 @@ mod tests {
         let post = &mut app.posts.as_mut().unwrap()[0];
         post.preview = photo::preview(&Media::Photo(photo.clone()));
         post.text = "▧ Фото  Подпись".into();
+        post.source = "Подпись".into();
         let screen = render(&mut app, 90, 26);
         assert!(screen.contains("▀▀▀") && screen.contains("Подпись"));
         photo.raw.spoiler = true;
@@ -2282,12 +2299,12 @@ mod tests {
         let now = tokio::time::Instant::now();
         let mut app = fixture();
         app.live(Live::Lost("сеть".into()), now);
-        assert!(app.lost && app.status.starts_with(crate::LOST));
+        assert!(app.lost && app.status.starts_with(t().live_lost));
         app.live(Live::Lost("снова".into()), now);
         assert!(app.status.ends_with("сеть"));
         app.live(Live::Back, now);
         assert!(!app.lost && app.status.is_empty() && app.stale);
-        assert!(!render(&mut app, 96, 30).contains(crate::LOST));
+        assert!(!render(&mut app, 96, 30).contains(t().live_lost));
         // Another message stays on screen after a recovery.
         app.live(Live::Lost("сеть".into()), now);
         app.status = "Отправка…".into();
@@ -2358,5 +2375,212 @@ mod tests {
         });
         app.key(&client, K::Char('y')).await.unwrap();
         assert!(app.react.is_some() && copied().is_empty());
+    }
+
+    /// A photo message from Telegram with `caption`, sent long ago.
+    fn photo_message(peer: PeerRef) -> crate::Message {
+        use grammers_client::tl::types;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(30, 15)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let photo = types::Photo {
+            id: 1,
+            has_stickers: false,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            sizes: vec![
+                types::PhotoCachedSize {
+                    r#type: "s".into(),
+                    w: 30,
+                    h: 15,
+                    bytes: bytes.into_inner(),
+                }
+                .into(),
+            ],
+            video_sizes: None,
+            dc_id: 1,
+        };
+        crate::Message::from_raw_short_updates(
+            &test_client(),
+            types::UpdateShortSentMessage {
+                out: false,
+                id: 7,
+                pts: 0,
+                pts_count: 0,
+                // 2024-01-05 12:00 UTC stays in January in every time zone.
+                date: 1_704_456_000,
+                media: Some(
+                    types::MessageMediaPhoto {
+                        spoiler: false,
+                        live_photo: false,
+                        photo: Some(photo.into()),
+                        ttl_seconds: None,
+                        video: None,
+                    }
+                    .into(),
+                ),
+                entities: None,
+                ttl_period: None,
+            },
+            "**Caption** line".into(),
+            peer,
+        )
+    }
+
+    #[tokio::test]
+    async fn photo_labels_follow_the_language() {
+        use crate::i18n::{Lang, scoped};
+        for (lang, label, date) in [(Lang::En, "▧ Photo", "Jan "), (Lang::Ru, "▧ Фото", ".01 ")]
+        {
+            let _lang = scoped(lang);
+            let mut app = fixture();
+            app.chats[2].last = None;
+            let post = Post::from(photo_message(app.chats[0].peer));
+            // The label is part of the shown text, the copied source keeps the caption only.
+            assert_eq!(post.text, format!("{label}  **Caption** line"));
+            assert_eq!(post.source, "**Caption** line");
+            assert!(post.preview.is_some());
+            app.chats[0].last = Some(post.clone());
+            app.posts = Some(vec![post]);
+            let screen = render(&mut app, 110, 30);
+            // The sidebar previews the label, the bubble draws the picture and the caption.
+            assert!(
+                screen.contains(&format!("{label}  **Caption**")),
+                "{screen}"
+            );
+            assert!(screen.contains("▀▀▀") && screen.contains("Caption line"));
+            assert_eq!(screen.matches(label).count(), 1, "{screen}");
+            assert!(screen.contains(date), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn english_interface_keeps_content_and_keys() {
+        use crate::{K, i18n::Lang, i18n::scoped};
+        let _en = scoped(Lang::En);
+        let client = test_client();
+        let mut app = fixture();
+        app.folders = crate::folders::build(&app.chats, &[]);
+        let titles: Vec<_> = app.folders.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(titles, ["All chats", "Unread", "Private", "Groups"]);
+        let screen = render(&mut app, 120, 24);
+        // Chat titles and messages stay as sent, only the client's labels change.
+        assert!(screen.contains("All chats") && screen.contains("Скалолазание"));
+        assert!(screen.contains("Захвачу камеру"));
+        assert!(screen.contains("i insert") && screen.contains("y copy"));
+        assert!(screen.contains("Write a message…") && !screen.contains("ввод"));
+
+        // The Russian layout still drives the keys.
+        let key = app.normal_key(K::Char('н'));
+        app.key(&client, key).await.unwrap();
+        assert_eq!(app.status, "Text copied");
+        app.selected = 0;
+        app.posts.as_mut().unwrap()[0].source.clear();
+        app.key(&client, K::Char('y')).await.unwrap();
+        assert!(render(&mut app, 120, 24).contains("No text to copy"));
+        app.status.clear();
+        app.chats[0].unread = 0;
+        app.key(&client, K::Char('u')).await.unwrap();
+        assert_eq!(app.status, "No unread messages");
+
+        app.focus = Focus::Write;
+        app.status.clear();
+        assert!(render(&mut app, 120, 24).contains("F2 send"));
+        app.editor = true;
+        assert!(render(&mut app, 120, 24).contains("Editor"));
+        app.markdown = true;
+        assert!(render(&mut app, 120, 24).contains("Draft is empty"));
+        app.editor = false;
+        app.markdown = false;
+        app.focus = Focus::Chats;
+        app.key(&client, K::Char('f')).await.unwrap();
+        let screen = render(&mut app, 120, 24);
+        assert!(screen.contains("Folders") && screen.contains("5 chats · 1 unread"));
+        assert!(render(&mut app, 40, 4).contains("Enlarge window"));
+        // The warning fits the narrowest window that shows it.
+        assert!(render(&mut app, 15, 8).contains("Enlarge window"));
+    }
+
+    #[test]
+    fn russian_interface_labels() {
+        let mut app = fixture();
+        let screen = render(&mut app, 120, 24);
+        assert!(screen.contains("Все чаты") && screen.contains("i ввод"));
+        assert!(screen.contains("Написать сообщение…") && !screen.contains("Write"));
+        app.focus = Focus::Search;
+        app.picker
+            .open(Focus::Chats, true, &app.chats, &app.folders);
+        app.picker.selected = 0;
+        let screen = render(&mut app, 120, 24);
+        assert!(screen.contains("Папки") && screen.contains("5 чатов · 1 непрочит."));
+    }
+
+    #[test]
+    fn summary_labels_follow_the_language() {
+        use crate::i18n::{Lang, scoped};
+        // Saved summaries keep their Russian markers; only the shown labels change.
+        let sample = "21.12.2026 10:00  ·  m  ·  Последние  ·  сообщений 3\n[Риск] A\n[Решение] B";
+        for (lang, title, header, labels) in [
+            (
+                Lang::En,
+                "Personal summary",
+                "Latest  ·  3 messages",
+                ["▲ Risk", "✓ Decision"],
+            ),
+            (
+                Lang::Ru,
+                "Личная сводка",
+                "Последние  ·  сообщений 3",
+                ["▲ Риск", "✓ Решение"],
+            ),
+        ] {
+            let _lang = scoped(lang);
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|f| summary(f, "Чат", summary_text(sample), "", &mut 0))
+                .unwrap();
+            let screen: String = (terminal.backend().buffer().content.iter())
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                screen.contains(title) && screen.contains(header),
+                "{screen}"
+            );
+            assert!(labels.iter().all(|l| screen.contains(l)), "{screen}");
+        }
+    }
+
+    #[test]
+    fn summary_header_follows_the_language() {
+        use crate::i18n::{Lang, scoped};
+        let ru = [
+            "21.12.2026 10:00  ·  m  ·  Последние  ·  сообщений 3",
+            "21.12.2026 10:00  ·  m  ·  Непрочитанные  ·  сообщений 1",
+        ];
+        let header = |raw| summary_text(raw).lines[0].to_string();
+        {
+            let _en = scoped(Lang::En);
+            assert_eq!(
+                header(ru[0]),
+                "21.12.2026 10:00  ·  m  ·  Latest  ·  3 messages"
+            );
+            assert_eq!(
+                header(ru[1]),
+                "21.12.2026 10:00  ·  m  ·  Unread  ·  1 message"
+            );
+            // Unknown scopes and counts stay as saved.
+            for raw in [
+                "21.12.2026 10:00  ·  m  ·  Другое  ·  сообщений 3",
+                "21.12.2026 10:00  ·  m  ·  Последние  ·  сообщений много",
+                "Заметка  ·  сообщений 3",
+            ] {
+                assert_eq!(header(raw), raw);
+            }
+        }
+        for raw in ru {
+            assert_eq!(header(raw), raw);
+        }
     }
 }
