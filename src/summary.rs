@@ -179,14 +179,13 @@ async fn generate(client: &Client, chat: &Chat, config: &Config, unread: bool) -
     ))
 }
 
-pub async fn open(terminal: &mut DefaultTerminal, client: &Client, chat: &Chat) -> Result<()> {
-    let account = tokio::time::timeout(Duration::from_secs(10), client.get_me())
-        .await??
-        .id();
-    let path = crate::data_dir()?
-        .join("summaries")
-        .join(account.to_string())
-        .join(format!("{}.txt", chat.peer.id));
+pub async fn open(
+    terminal: &mut DefaultTerminal,
+    client: &Client,
+    dir: &Path,
+    chat: &Chat,
+) -> Result<()> {
+    let path = dir.join(format!("{}.txt", chat.peer.id));
     let mut saved = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => format!(

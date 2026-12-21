@@ -434,6 +434,7 @@ struct App {
     image: Option<image::DynamicImage>,
     status: String,
     pending_g: bool,
+    summaries: PathBuf,
 }
 
 impl App {
@@ -981,10 +982,11 @@ impl App {
             {
                 self.status = "Открываю личную сводку…".into();
                 terminal.draw(|f| self.draw(f))?;
-                self.status = match summary::open(terminal, &client, &self.chats[i]).await {
-                    Ok(()) => String::new(),
-                    Err(e) => e.to_string(),
-                };
+                self.status =
+                    match summary::open(terminal, &client, &self.summaries, &self.chats[i]).await {
+                        Ok(()) => String::new(),
+                        Err(e) => e.to_string(),
+                    };
                 continue;
             }
             let old_load = self.load;
@@ -1043,7 +1045,14 @@ impl App {
 #[tokio::main]
 async fn main() -> Result<()> {
     let client = login().await?;
-    let mut app = App::default();
+    // Fetched once so saved summaries open offline.
+    let summaries = data_dir()?
+        .join("summaries")
+        .join(client.get_me().await?.id().to_string());
+    let mut app = App {
+        summaries,
+        ..App::default()
+    };
     app.dialogs(&client).await?;
     let mut terminal = ratatui::try_init()?;
     if let Err(error) = execute!(io::stdout(), event::EnableBracketedPaste) {
