@@ -1,4 +1,4 @@
-use crate::{Chat, Client, DefaultTerminal, K, Result, event, tl};
+use crate::{Chat, Client, DefaultTerminal, K, Message, Result, event, tl};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
@@ -102,6 +102,26 @@ impl Config {
     }
 }
 
+/// Protected, self-destructing and spoiler messages never leave the device.
+fn shareable(m: &Message) -> bool {
+    let tl::enums::Message::Message(raw) = &m.raw else {
+        return false;
+    };
+    !(raw.noforwards
+        || raw.ttl_period.is_some()
+        || raw
+            .entities
+            .iter()
+            .flatten()
+            .any(|e| matches!(e, tl::enums::MessageEntity::Spoiler(_)))
+        || m.text().trim().is_empty()
+        || match &raw.media {
+            Some(tl::enums::MessageMedia::Photo(p)) => p.ttl_seconds.is_some() || p.spoiler,
+            Some(tl::enums::MessageMedia::Document(d)) => d.ttl_seconds.is_some() || d.spoiler,
+            _ => false,
+        })
+}
+
 async fn collect(client: &Client, chat: &Chat, unread: bool) -> Result<Vec<Value>> {
     let mut iter = client.iter_messages(chat.peer).limit(LIMIT);
     let mut entries = Vec::new();
@@ -111,26 +131,7 @@ async fn collect(client: &Client, chat: &Chat, unread: bool) -> Result<Vec<Value
         if unread && m.id() <= chat.read_until {
             break;
         }
-        let tl::enums::Message::Message(raw) = &m.raw else {
-            continue;
-        };
-        if raw.noforwards
-            || raw.ttl_period.is_some()
-            || raw
-                .entities
-                .iter()
-                .flatten()
-                .any(|e| matches!(e, tl::enums::MessageEntity::Spoiler(_)))
-            || m.text().trim().is_empty()
-            || match &raw.media {
-                Some(tl::enums::MessageMedia::Photo(p)) => p.ttl_seconds.is_some() || p.spoiler,
-                Some(tl::enums::MessageMedia::Document(d)) => d.ttl_seconds.is_some() || d.spoiler,
-                _ => false,
-            }
-        {
-            continue;
-        }
-        if unread && m.outgoing() {
+        if !shareable(&m) || unread && m.outgoing() {
             continue;
         }
         let length = m.text().chars().count();
@@ -310,6 +311,70 @@ mod tests {
         net::TcpListener,
         os::unix::fs::PermissionsExt,
     };
+
+    #[tokio::test]
+    async fn protected_messages_are_not_shared() {
+        use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+        let pool = crate::SenderPool::new(
+            std::sync::Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+        );
+        let message = |text: &str| {
+            Message::from_raw_short_updates(
+                &Client::new(pool.handle.clone()),
+                tl::types::UpdateShortSentMessage {
+                    out: false,
+                    id: 1,
+                    pts: 0,
+                    pts_count: 0,
+                    date: 0,
+                    media: None,
+                    entities: None,
+                    ttl_period: None,
+                },
+                text.into(),
+                PeerRef {
+                    id: PeerId::user(1).unwrap(),
+                    auth: PeerAuth::from_hash(0),
+                },
+            )
+        };
+        let edit = |change: &dyn Fn(&mut tl::types::Message)| {
+            let mut m = message("Текст");
+            let tl::enums::Message::Message(raw) = &mut m.raw else {
+                unreachable!()
+            };
+            change(raw);
+            shareable(&m)
+        };
+        assert!(edit(&|_| {}));
+        assert!(!shareable(&message("  ")));
+        assert!(!edit(&|raw| raw.noforwards = true));
+        assert!(!edit(&|raw| raw.ttl_period = Some(60)));
+        assert!(!edit(&|raw| {
+            raw.entities = Some(vec![
+                tl::types::MessageEntitySpoiler {
+                    offset: 0,
+                    length: 1,
+                }
+                .into(),
+            ])
+        }));
+        for (spoiler, ttl_seconds) in [(true, None), (false, Some(5))] {
+            assert!(!edit(&|raw| {
+                raw.media = Some(
+                    tl::types::MessageMediaPhoto {
+                        spoiler,
+                        live_photo: false,
+                        photo: None,
+                        ttl_seconds,
+                        video: None,
+                    }
+                    .into(),
+                )
+            }));
+        }
+    }
 
     #[test]
     fn refuse_insecure_urls() {
