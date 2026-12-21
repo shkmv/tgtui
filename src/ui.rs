@@ -1316,7 +1316,83 @@ mod tests {
                 ..post(&app.chats[chat].title, "Новое")
             }),
             edited: false,
+            silent: false,
         }
+    }
+
+    #[test]
+    fn bell_rings_for_new_unread_incoming_messages_only() {
+        use crate::{BELL_GAP, Live};
+        type Edit = fn(&mut Live);
+        /// Delivers message `id` to `chat`, changed by `edit`, and reports whether it rang.
+        fn ring(app: &mut App, chat: usize, id: i32, at: tokio::time::Instant, edit: Edit) -> bool {
+            let mut event = incoming(app, chat, id);
+            edit(&mut event);
+            app.live(event, at);
+            app.bell.take(at)
+        }
+        fn new(_: &mut Live) {}
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        app.bell.enabled = true;
+        assert!(ring(&mut app, 2, 5, now, new));
+        // A duplicate, and anything within the gap, stays quiet.
+        app.bell.last = None;
+        assert!(!ring(&mut app, 2, 5, now, new));
+        assert!(ring(&mut app, 2, 6, now, new));
+        assert!(!ring(&mut app, 3, 7, now + BELL_GAP / 2, new));
+        assert!(ring(&mut app, 3, 8, now + BELL_GAP, new));
+        // Outgoing, silent, edited, already read and muted messages.
+        let cases: [(usize, i32, Edit); 5] = [
+            (1, 20, |e| {
+                if let Live::Message { post, .. } = e {
+                    post.out = true
+                }
+            }),
+            (1, 21, |e| {
+                if let Live::Message { silent, .. } = e {
+                    *silent = true
+                }
+            }),
+            (1, 22, |e| {
+                if let Live::Message { edited, .. } = e {
+                    *edited = true
+                }
+            }),
+            (4, 30, new),
+            (0, 31, new),
+        ];
+        app.chats[4].read_until = 30;
+        app.chats[0].info.muted = true;
+        for (chat, id, edit) in cases {
+            app.bell.last = None;
+            assert!(!ring(&mut app, chat, id, now, edit), "message {id}");
+        }
+        // History, polls and sends never ring, even for an unmuted chat and an unread incoming post.
+        let open = app.index().expect("a chat is open");
+        app.chats[open].info.muted = false;
+        app.chats[open].read_until = 0;
+        app.bell.last = None;
+        let polled = Post {
+            id: 40,
+            out: false,
+            ..post("Дима", "Из истории")
+        };
+        assert!(!polled.out && polled.id > app.chats[open].read_until);
+        app.apply_history(crate::Batch {
+            posts: vec![polled],
+            more: false,
+            emoji: Default::default(),
+        });
+        let sent = Post {
+            id: 41,
+            ..post("Вы", "Отправлено")
+        };
+        assert!(app.arrived(3, sent));
+        assert!(!app.bell.take(now));
+        // `TGTUI_SOUND=0` turns it off.
+        app.bell.enabled = false;
+        assert!(!ring(&mut app, 2, 50, now, new));
     }
 
     #[test]
@@ -1550,6 +1626,7 @@ mod tests {
             peer,
             post: Box::new(sent),
             edited: false,
+            silent: false,
         };
         app.live(echo, now);
         assert_eq!((app.chats[3].unread, app.bumps), (0, 2));

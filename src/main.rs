@@ -363,6 +363,8 @@ impl Receipt {
 const TYPING: Duration = Duration::from_secs(6);
 /// Coalesces bursts of live events into one list rebuild and one history request.
 const THROTTLE: Duration = Duration::from_millis(250);
+/// Shortest pause between two bells, however many messages arrive.
+const BELL_GAP: Duration = Duration::from_secs(2);
 /// Status shown while the live stream is down.
 const LOST: &str = "Нет живых обновлений";
 
@@ -372,6 +374,8 @@ enum Live {
         peer: PeerId,
         post: Box<Post>,
         edited: bool,
+        /// Sent without notification.
+        silent: bool,
     },
     /// Only channel deletions name their chat.
     Deleted(Option<PeerId>),
@@ -397,6 +401,7 @@ impl Live {
     fn message(m: Message, edited: bool) -> Self {
         Self::Message {
             peer: m.peer_id(),
+            silent: m.silent(),
             post: Box::new(m.into()),
             edited,
         }
@@ -598,6 +603,37 @@ async fn history(
     })
 }
 
+/// The terminal bell for live incoming messages.
+#[derive(Default)]
+struct Bell {
+    enabled: bool,
+    /// A message asked to ring since the last check.
+    pending: bool,
+    last: Option<Instant>,
+}
+
+impl Bell {
+    /// On unless `TGTUI_SOUND=0`.
+    fn from_env() -> Self {
+        Self {
+            enabled: env::var("TGTUI_SOUND").map_or(true, |v| v.trim() != "0"),
+            ..Self::default()
+        }
+    }
+    /// Returns true when the bell should ring now. A request within `BELL_GAP` of the last
+    /// bell is dropped, not delayed.
+    fn take(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.pending)
+            || !self.enabled
+            || self.last.is_some_and(|at| now < at + BELL_GAP)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Focus {
     #[default]
@@ -644,6 +680,7 @@ struct App {
     pending_g: bool,
     summaries: PathBuf,
     emoji: HashMap<i64, String>,
+    bell: Bell,
 }
 
 impl App {
@@ -676,13 +713,18 @@ impl App {
                 peer,
                 post,
                 edited,
+                silent,
             } => {
                 let Some(i) = self.find(peer) else {
                     self.stale |= !edited;
                     return false;
                 };
                 if !edited {
-                    self.arrived(i, *post);
+                    let chat = &self.chats[i];
+                    let ring =
+                        !post.out && !silent && !chat.info.muted && post.id > chat.read_until;
+                    // `arrived` is false for a copy already seen live, by a poll or a send.
+                    self.bell.pending |= self.arrived(i, *post) && ring;
                 } else if let Some(last) = &mut self.chats[i].last
                     && last.id == post.id
                 {
@@ -1235,6 +1277,12 @@ impl App {
                     touched |= self.live(event, now);
                     flush.get_or_insert(now + THROTTLE);
                 }
+                if self.bell.take(now) {
+                    let mut out = io::stdout().lock();
+                    // The sound is optional, so a failed write is not an error.
+                    let _ = io::Write::write_all(&mut out, b"\x07")
+                        .and_then(|_| io::Write::flush(&mut out));
+                }
                 // Sends and history polls move chats too.
                 if self.dirty {
                     flush.get_or_insert(now + THROTTLE);
@@ -1470,6 +1518,7 @@ async fn main() -> Result<()> {
         .join(client.get_me().await?.id().to_string());
     let mut app = App {
         summaries,
+        bell: Bell::from_env(),
         ..App::default()
     };
     app.dialogs(&client).await?;
