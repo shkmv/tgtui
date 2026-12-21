@@ -421,6 +421,8 @@ struct App {
     folder: usize,
     filters: Vec<tl::enums::DialogFilter>,
     more: Option<tokio::task::JoinHandle<Result<Vec<Chat>>>>,
+    /// The `more` job holds a full refresh that replaces `chats` instead of extending it.
+    replace: bool,
     first: usize,
     picker: picker::Picker,
     focus: Focus,
@@ -596,13 +598,14 @@ impl App {
         let mut chats = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let initial = self.folders.is_empty();
-        while let Some(d) = iter.next().await? {
+        // A refresh keeps the current list on screen and loads every dialog in the background.
+        while initial && let Some(d) = iter.next().await? {
             if let Some(chat) = Chat::from_dialog(d)
                 && seen.insert(chat.peer.id)
             {
                 chats.push(chat)
             }
-            if initial && chats.len() == 100 {
+            if chats.len() == 100 {
                 break;
             }
         }
@@ -620,7 +623,8 @@ impl App {
         if let Some(job) = self.more.take() {
             job.abort()
         }
-        if initial && chats.len() == 100 {
+        self.replace = !initial;
+        if !initial || chats.len() == 100 {
             self.more = Some(tokio::spawn(async move {
                 let mut more = Vec::new();
                 while let Some(d) = iter.next().await? {
@@ -633,7 +637,11 @@ impl App {
                 Ok(more)
             }));
         }
-        self.set_chats(chats);
+        if initial {
+            self.set_chats(chats)
+        } else {
+            self.update_folders()
+        }
         Ok(())
     }
     fn switch_folder(&mut self, index: usize) {
@@ -866,7 +874,19 @@ impl App {
                     continue 'draw;
                 }
                 if self.more.as_ref().is_some_and(|job| job.is_finished()) {
+                    let replace = std::mem::take(&mut self.replace);
                     match self.more.take().unwrap().await? {
+                        Ok(chats) if replace => {
+                            let old = self.chat_position();
+                            self.set_chats(chats);
+                            if old != self.chat_position() {
+                                if let Some(job) = task.take() {
+                                    job.abort()
+                                }
+                                self.unread_id = None;
+                                self.jump(Load::Open);
+                            }
+                        }
                         Ok(more) if !more.is_empty() => {
                             self.chats.extend(more);
                             self.update_folders();
