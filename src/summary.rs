@@ -1,4 +1,8 @@
-use crate::{Chat, Client, DefaultTerminal, K, Message, Result, event, tl};
+use crate::{
+    Chat, Client, DefaultTerminal, K, Message, Result, event,
+    theme::{POLL, Watch},
+    tl,
+};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +13,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+use tokio::time::Instant;
 
 const LIMIT: usize = 200;
 const CHAR_LIMIT: usize = 48_000;
@@ -192,6 +197,7 @@ pub async fn open(
     client: &Client,
     dir: &Path,
     chat: &Chat,
+    watch: &mut Watch,
 ) -> Result<()> {
     let path = dir.join(format!("{}.txt", chat.peer.id));
     let mut saved = match fs::read_to_string(&path) {
@@ -218,6 +224,11 @@ pub async fn open(
             "r последние   u непрочитанные   j/k прокрутка   Esc назад"
         };
         terminal.draw(|f| crate::ui::summary(f, &chat.title, content, help, &mut scroll))?;
+        // Redraws once a second while idle, in the current theme colors.
+        if !event::poll(POLL)? {
+            watch.tick(Instant::now());
+            continue;
+        }
         let event::Event::Key(key) = event::read()? else {
             continue;
         };
@@ -268,15 +279,16 @@ pub async fn open(
                     && let Some((config, unread)) = confirm.take() =>
             {
                 scroll = 0;
-                terminal.draw(|f| {
+                let preparing = |f: &mut ratatui::Frame| {
                     crate::ui::summary(
                         f,
                         &chat.title,
                         "Готовлю сводку…".into(),
                         "Esc прервать",
-                        &mut scroll,
+                        &mut 0,
                     )
-                })?;
+                };
+                terminal.draw(preparing)?;
                 let request = generate(client, chat, &config, unread);
                 tokio::pin!(request);
                 loop {
@@ -295,6 +307,9 @@ pub async fn open(
                             break;
                         }
                         _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                            if watch.tick(Instant::now()) {
+                                terminal.draw(preparing)?;
+                            }
                             if event::poll(Duration::ZERO)?
                                 && let event::Event::Key(k) = event::read()?
                                 && k.code == K::Esc {

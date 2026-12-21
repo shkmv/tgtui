@@ -1,4 +1,4 @@
-use super::{App, Draft, Focus, Post, REACTIONS, clean, photo, quote};
+use super::{App, Draft, Focus, Post, REACTIONS, clean, photo, quote, theme::Palette};
 use ratatui::{
     prelude::*,
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
@@ -8,19 +8,13 @@ use unicode_segmentation::UnicodeSegmentation;
 mod markdown;
 
 pub const SPLIT: u16 = 78;
-const BASE: Color = Color::Rgb(16, 25, 34);
-const PANEL: Color = Color::Rgb(23, 37, 49);
-const OUT: Color = Color::Rgb(28, 61, 79);
-const ACTIVE: Color = Color::Rgb(37, 77, 103);
-const BLUE: Color = Color::Rgb(112, 201, 255);
-const WARNING: Color = Color::Rgb(255, 135, 128);
-const AMBER: Color = Color::Rgb(255, 191, 105);
-const MINT: Color = Color::Rgb(120, 229, 193);
-const TEXT: Color = Color::Rgb(228, 238, 247);
-const DIM: Color = Color::Rgb(160, 182, 200);
+/// Colors of the current Omarchy theme, or the original palette without one.
+fn pal() -> Palette {
+    crate::theme::current()
+}
 
 fn fill(f: &mut Frame, r: Rect, bg: Color) {
-    f.render_widget(Block::new().fg(TEXT).bg(bg), r)
+    f.render_widget(Block::new().fg(pal().text).bg(bg), r)
 }
 fn pad(r: Rect, n: u16) -> Rect {
     r.inner(Margin::new(n, 0))
@@ -30,7 +24,7 @@ fn row(r: Rect, y: u16) -> Rect {
 }
 fn center(f: &mut Frame, r: Rect, s: &str) {
     if !r.is_empty() {
-        f.render_widget(Line::from(s).centered().fg(DIM), row(r, r.height / 2))
+        f.render_widget(Line::from(s).centered().fg(pal().dim), row(r, r.height / 2))
     }
 }
 
@@ -50,7 +44,7 @@ pub fn summary_text(content: &str) -> Text<'_> {
     let mut lines = Vec::new();
     for (i, raw) in content.lines().enumerate() {
         if i == 0 && raw.contains("  ·  сообщений ") {
-            lines.push(Line::from(raw).fg(DIM));
+            lines.push(Line::from(raw).fg(pal().dim));
             continue;
         }
         let trimmed = raw.trim_start();
@@ -60,11 +54,11 @@ pub fn summary_text(content: &str) -> Text<'_> {
             continue;
         };
         let (label, color) = match tag {
-            "Риск" => ("▲ Риск", WARNING),
-            "Важно" => ("◆ Важно", AMBER),
-            "Решение" => ("✓ Решение", MINT),
-            "Вопрос" => ("? Вопрос", BLUE),
-            "Инфо" => ("•", DIM),
+            "Риск" => ("▲ Риск", pal().warning),
+            "Важно" => ("◆ Важно", pal().amber),
+            "Решение" => ("✓ Решение", pal().mint),
+            "Вопрос" => ("? Вопрос", pal().blue),
+            "Инфо" => ("•", pal().dim),
             _ => {
                 lines.push(Line::from(raw));
                 continue;
@@ -91,7 +85,7 @@ pub fn summary_text(content: &str) -> Text<'_> {
             spans.push(if mark == "**" {
                 phrase.bold()
             } else {
-                phrase.underlined().fg(BLUE)
+                phrase.underlined().fg(pal().blue)
             });
             rest = tail;
         }
@@ -103,7 +97,7 @@ pub fn summary_text(content: &str) -> Text<'_> {
 
 pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll: &mut u16) {
     let area = f.area();
-    fill(f, area, BASE);
+    fill(f, area, pal().base);
     let panel = pad(area, area.width.saturating_sub(84) / 2);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(2),
@@ -113,7 +107,7 @@ pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll
     .areas(panel);
     f.render_widget(
         Line::from(vec![
-            " Личная сводка  ".fg(BASE).bg(MINT).bold(),
+            " Личная сводка  ".fg(pal().base).bg(pal().mint).bold(),
             format!("  {title}").bold(),
         ]),
         header,
@@ -126,7 +120,7 @@ pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll
             .saturating_sub(body.height as usize) as u16,
     );
     f.render_widget(paragraph.scroll((*scroll, 0)), body);
-    f.render_widget(help.fg(BLUE), pad(footer, 1));
+    f.render_widget(help.fg(pal().blue), pad(footer, 1));
 }
 
 impl App {
@@ -136,7 +130,7 @@ impl App {
     pub fn draw_frame(&mut self, f: &mut Frame, native: bool) {
         self.receipt = None;
         let area = f.area();
-        fill(f, area, BASE);
+        fill(f, area, pal().base);
         if area.height < 5 || area.width < 16 {
             return center(f, area, "Увеличьте окно");
         }
@@ -173,15 +167,15 @@ impl App {
             }
         }
         let (mode, color) = if self.image.is_some() {
-            (" PHOTO ", BLUE)
+            (" PHOTO ", pal().blue)
         } else if self.pending_g {
-            (" g… ", BLUE)
+            (" g… ", pal().blue)
         } else {
             match self.focus {
-                Focus::Write => (" INSERT ", MINT),
-                Focus::Search if self.picker.folders => (" FOLDERS ", MINT),
-                Focus::Search => (" SEARCH ", Color::Yellow),
-                _ => (" NORMAL ", BLUE),
+                Focus::Write => (" INSERT ", pal().mint),
+                Focus::Search if self.picker.folders => (" FOLDERS ", pal().mint),
+                Focus::Search => (" SEARCH ", pal().amber),
+                _ => (" NORMAL ", pal().blue),
             }
         };
         let [label, footer] = Layout::horizontal([
@@ -189,7 +183,7 @@ impl App {
             Constraint::Min(0),
         ])
         .areas(footer);
-        f.render_widget(mode.fg(BASE).bg(color).bold(), label);
+        f.render_widget(mode.fg(pal().base).bg(color).bold(), label);
         let help = if self.image.is_some() {
             "Esc закрыть фото"
         } else {
@@ -231,13 +225,16 @@ impl App {
             }
         };
         if !self.status.is_empty() {
-            f.render_widget(clean(&self.status).yellow(), pad(footer, 1))
+            f.render_widget(clean(&self.status).fg(pal().amber), pad(footer, 1))
         } else {
             let hints = help
                 .split("   ")
                 .flat_map(|s| {
                     let (key, action) = s.split_once(' ').unwrap();
-                    [key.fg(BLUE).bold(), format!(" {action}   ").fg(DIM)]
+                    [
+                        key.fg(pal().blue).bold(),
+                        format!(" {action}   ").fg(pal().dim),
+                    ]
                 })
                 .collect::<Vec<_>>();
             f.render_widget(Line::from(hints), pad(footer, 1));
@@ -256,22 +253,26 @@ impl App {
             h,
         );
         let count = draft.text.chars().count();
-        let count = format!(" {count}/4096 ").fg(if count > 4096 { WARNING } else { DIM });
+        let count = format!(" {count}/4096 ").fg(if count > 4096 {
+            pal().warning
+        } else {
+            pal().dim
+        });
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(BLUE))
+            .border_style(Style::new().fg(pal().blue))
             .title(
                 if self.markdown {
                     " Предпросмотр "
                 } else {
                     " Редактор "
                 }
-                .fg(BLUE)
+                .fg(pal().blue)
                 .bold(),
             )
             .title_top(Line::from(count).right_aligned())
-            .bg(ACTIVE)
-            .fg(TEXT);
+            .bg(pal().active)
+            .fg(pal().text);
         let inner = pad(block.inner(popup), 1);
         f.render_widget(Clear, popup);
         f.render_widget(block, popup);
@@ -282,7 +283,7 @@ impl App {
         ])
         .areas(inner);
         if let Some((_, preview)) = reply {
-            let label = vec!["↩ Ответ · ".fg(BLUE), preview.as_str().fg(DIM)];
+            let label = vec!["↩ Ответ · ".fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), replying);
         }
         if text.is_empty() {
@@ -345,8 +346,8 @@ impl App {
         );
         let border = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(BLUE)
-            .bg(PANEL)
+            .border_style(pal().blue)
+            .bg(pal().panel)
             .title(
                 if picker.folders {
                     " Папки "
@@ -354,14 +355,14 @@ impl App {
                     " Поиск чатов "
                 }
                 .bold()
-                .fg(BLUE),
+                .fg(pal().blue),
             )
-            .title_bottom(Line::from(count).right_aligned().fg(DIM));
+            .title_bottom(Line::from(count).right_aligned().fg(pal().dim));
         let inner = border.inner(left);
         f.render_widget(border, left);
         let prompt = row(inner, 0);
-        fill(f, prompt, OUT);
-        f.render_widget(" ❯ ".fg(BLUE), prompt);
+        fill(f, prompt, pal().out);
+        f.render_widget(" ❯ ".fg(pal().blue), prompt);
         let field = pad(prompt, 3);
         let draft = &picker.query;
         let mut start = draft.cursor;
@@ -379,7 +380,7 @@ impl App {
         let gap = if inner.height > 5 { 2 } else { 1 };
         let rows = usize::from(inner.height - gap);
         if picker.hits.is_empty() {
-            f.render_widget(" Нет совпадений".fg(DIM), row(inner, gap));
+            f.render_widget(" Нет совпадений".fg(pal().dim), row(inner, gap));
             return;
         }
         let start = picker
@@ -397,25 +398,25 @@ impl App {
             let line = row(inner, gap + n as u16);
             let active = start + n == picker.selected;
             if active {
-                fill(f, line, ACTIVE)
+                fill(f, line, pal().active)
             }
             let mut spans = vec![if active {
-                " › ".fg(BLUE).bold()
+                " › ".fg(pal().blue).bold()
             } else {
                 "   ".into()
             }];
             spans.extend(title.graphemes(true).enumerate().map(|(i, g)| {
                 if hit.positions.binary_search(&(i as u32)).is_ok() {
-                    g.fg(MINT).bold()
+                    g.fg(pal().mint).bold()
                 } else {
-                    g.fg(TEXT)
+                    g.fg(pal().text)
                 }
             }));
             if picker.folders && hit.index == self.folder {
-                spans.push(" ✓".fg(MINT))
+                spans.push(" ✓".fg(pal().mint))
             }
             if unread > 0 {
-                spans.push(format!("  {unread}").fg(BLUE))
+                spans.push(format!("  {unread}").fg(pal().blue))
             }
             f.render_widget(Line::from(spans), line);
         }
@@ -425,28 +426,28 @@ impl App {
         let index = picker.current().unwrap().index;
         let border = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(DIM)
+            .border_style(pal().dim)
             .title(
                 if picker.folders {
                     " Чаты "
                 } else {
                     " Последнее сообщение "
                 }
-                .fg(DIM),
+                .fg(pal().dim),
             );
         let content = pad(border.inner(preview), 1);
         f.render_widget(border, preview);
         if picker.folders {
             let folder = &self.folders[index];
             f.render_widget(
-                format!("{} чатов · {} непрочит.", folder.rows.len(), folder.unread).fg(BLUE),
+                format!("{} чатов · {} непрочит.", folder.rows.len(), folder.unread).fg(pal().blue),
                 row(content, 0),
             );
             for (line, &i) in content.rows().skip(2).zip(&folder.rows) {
                 let chat = &self.chats[i];
                 f.render_widget(
                     Line::from(vec![
-                        if chat.unread() { "● " } else { "  " }.fg(BLUE),
+                        if chat.unread() { "● " } else { "  " }.fg(pal().blue),
                         chat.title.as_str().into(),
                     ]),
                     line,
@@ -455,7 +456,7 @@ impl App {
             return;
         }
         let chat = &self.chats[index];
-        f.render_widget(chat.title.as_str().bold().fg(BLUE), row(content, 0));
+        f.render_widget(chat.title.as_str().bold().fg(pal().blue), row(content, 0));
         if content.height < 3 {
             return;
         }
@@ -468,7 +469,7 @@ impl App {
         } else {
             format!("{}  {stamp}", post.sender)
         };
-        f.render_widget(meta.fg(DIM), row(content, 1));
+        f.render_widget(meta.fg(pal().dim), row(content, 1));
         let mut lines = Vec::new();
         post_lines(post, &mut lines, content.width, 8.min(content.height - 2));
         let body = Rect::new(content.x, content.y + 2, content.width, content.height - 2);
@@ -476,7 +477,7 @@ impl App {
     }
 
     fn sidebar(&mut self, f: &mut Frame, r: Rect, focused: bool) {
-        fill(f, r, PANEL);
+        fill(f, r, pal().panel);
         let folder = &self.folders[self.folder];
         let header = pad(row(r, 1), 1);
         let count = format!(
@@ -491,16 +492,16 @@ impl App {
         .areas(header);
         f.render_widget(
             Line::from(vec![
-                "f ".fg(MINT),
+                "f ".fg(pal().mint),
                 folder
                     .title
                     .as_str()
                     .bold()
-                    .fg(if focused { BLUE } else { TEXT }),
+                    .fg(if focused { pal().blue } else { pal().text }),
             ]),
             title,
         );
-        f.render_widget(count.fg(DIM), total);
+        f.render_widget(count.fg(pal().dim), total);
         if folder.rows.is_empty() {
             return center(f, r, "Нет чатов");
         }
@@ -522,12 +523,12 @@ impl App {
             );
             let active = self.first + offset == folder.row;
             if active {
-                fill(f, item, ACTIVE);
+                fill(f, item, pal().active);
                 for line in item.rows() {
-                    f.render_widget("▎".fg(if focused { BLUE } else { DIM }), line)
+                    f.render_widget("▎".fg(if focused { pal().blue } else { pal().dim }), line)
                 }
             }
-            let muted = if active { TEXT } else { DIM };
+            let muted = if active { pal().text } else { pal().dim };
             let time = chat
                 .last
                 .as_ref()
@@ -554,14 +555,14 @@ impl App {
             ])
             .areas(pad(row(item, 1), 2));
             if !badge.is_empty() {
-                f.render_widget(badge.fg(BASE).bg(BLUE).bold(), badge_area)
+                f.render_widget(badge.fg(pal().base).bg(pal().blue).bold(), badge_area)
             }
             if self.typing.contains_key(&chat.peer.id) {
-                f.render_widget("печатает…".fg(MINT).italic(), preview)
+                f.render_widget("печатает…".fg(pal().mint).italic(), preview)
             } else if !chat.draft.text.is_empty() {
                 f.render_widget(
                     Line::from(vec![
-                        "Черновик  ".yellow(),
+                        "Черновик  ".fg(pal().amber),
                         clean(&chat.draft.text).fg(muted),
                     ]),
                     preview,
@@ -572,8 +573,8 @@ impl App {
                     spans.extend([mark, " ".into()])
                 }
                 spans.extend([
-                    if post.out { "Вы  " } else { "" }.fg(MINT),
-                    if post.forward.is_some() { "↪ " } else { "" }.fg(AMBER),
+                    if post.out { "Вы  " } else { "" }.fg(pal().mint),
+                    if post.forward.is_some() { "↪ " } else { "" }.fg(pal().amber),
                     clean(&post.text).fg(muted),
                 ]);
                 f.render_widget(Line::from(spans), preview)
@@ -604,7 +605,7 @@ impl App {
         ])
         .areas(r);
         if let Some((_, preview)) = reply {
-            let label = vec!["↩ Ответ · ".fg(BLUE), preview.as_str().fg(DIM)];
+            let label = vec!["↩ Ответ · ".fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), pad(replying, 3));
         }
         if let Some(react) = &self.react {
@@ -617,15 +618,15 @@ impl App {
                 .map(|(k, label)| {
                     let chip = format!(" {label} ");
                     if k == react.choice {
-                        chip.fg(BASE).bg(MINT).bold()
+                        chip.fg(pal().base).bg(pal().mint).bold()
                     } else {
-                        chip.fg(TEXT)
+                        chip.fg(pal().text)
                     }
                 })
                 .collect();
             let area = pad(picking, 3);
             let room = usize::from(area.width);
-            let label = "Реакция ".fg(BLUE);
+            let label = "Реакция ".fg(pal().blue);
             let mut spans = Vec::new();
             if label.width() + chips.iter().map(Span::width).sum::<usize>() <= room {
                 spans.push(label)
@@ -644,23 +645,24 @@ impl App {
             spans.extend(chips.drain(first..));
             f.render_widget(Line::from(spans), area);
         }
-        let mut title = vec![
-            chat.title
-                .as_str()
-                .bold()
-                .fg(if focused { BLUE } else { TEXT }),
-        ];
+        let mut title =
+            vec![
+                chat.title
+                    .as_str()
+                    .bold()
+                    .fg(if focused { pal().blue } else { pal().text }),
+            ];
         if self.typing.contains_key(&chat.peer.id) {
-            title.push("  печатает…".fg(MINT).italic())
+            title.push("  печатает…".fg(pal().mint).italic())
         }
         f.render_widget(Line::from(title), pad(row(head, 1), 2));
         let read_out = chat.private().then_some(chat.read_out);
         let field = pad(input, 2).inner(Margin::new(0, if input.height > 2 { 1 } else { 0 }));
-        fill(f, field, if writing { ACTIVE } else { PANEL });
-        f.render_widget(" ›".fg(BLUE), field);
+        fill(f, field, if writing { pal().active } else { pal().panel });
+        f.render_widget(" ›".fg(pal().blue), field);
         let text = pad(field, 3);
         if !writing && chat.draft.text.is_empty() {
-            f.render_widget("Написать сообщение…".fg(DIM), text);
+            f.render_widget("Написать сообщение…".fg(pal().dim), text);
         } else {
             let offset = (y + 1).saturating_sub(usize::from(text.height));
             let visible = lines
@@ -728,7 +730,7 @@ impl App {
                 body.x + 1
             };
             let rect = Rect::new(x, y, w, rows);
-            fill(f, rect, if out { OUT } else { PANEL });
+            fill(f, rect, if out { pal().out } else { pal().panel });
             let framed = posts[idx].forward.is_some() && rows >= 3;
             let overflow = if posts[idx].forward.is_some() && !framed {
                 h.saturating_sub(rows + 2)
@@ -741,7 +743,7 @@ impl App {
                 if self.focus == Focus::History {
                     for line in rect.rows() {
                         f.render_widget(
-                            if out { "▐" } else { "▌" }.fg(BLUE),
+                            if out { "▐" } else { "▌" }.fg(pal().blue),
                             Rect::new(if out { rect.right() } else { x - 1 }, line.y, 1, 1),
                         )
                     }
@@ -752,7 +754,7 @@ impl App {
             if framed {
                 let border = Block::bordered()
                     .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(AMBER);
+                    .border_style(pal().amber);
                 f.render_widget(msg.block(border), rect);
             } else {
                 f.render_widget(msg, pad(rect, 1));
@@ -764,8 +766,15 @@ impl App {
                     " Новые "
                 };
                 let area = Rect::new(body.x, y - 1, body.width, 1);
-                f.render_widget("─".repeat(body.width.into()).fg(BLUE), area);
-                f.render_widget(Line::from(label).centered().bold().fg(BLUE).bg(BASE), area);
+                f.render_widget("─".repeat(body.width.into()).fg(pal().blue), area);
+                f.render_widget(
+                    Line::from(label)
+                        .centered()
+                        .bold()
+                        .fg(pal().blue)
+                        .bg(pal().base),
+                    area,
+                );
             }
             y = y.saturating_sub(1);
         }
@@ -774,7 +783,7 @@ impl App {
 
 fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height: u16) {
     if let Some(label) = &post.forward {
-        lines.push(Line::from(label.as_str()).fg(AMBER).bold());
+        lines.push(Line::from(label.as_str()).fg(pal().amber).bold());
     }
     if let Some(preview) = &post.preview {
         lines.extend(photo::lines(preview, width.min(38), height));
@@ -792,9 +801,9 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
             .flat_map(|r| {
                 let badge = format!(" {}\u{a0}{} ", r.emoji, r.count);
                 let chip = if r.mine {
-                    badge.fg(BASE).bg(MINT).bold()
+                    badge.fg(pal().base).bg(pal().mint).bold()
                 } else {
-                    badge.fg(TEXT).bg(ACTIVE)
+                    badge.fg(pal().text).bg(pal().active)
                 };
                 [chip, " ".into()]
             })
@@ -807,9 +816,9 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
 fn ticks(post: &Post, read_out: Option<i32>) -> Option<Span<'static>> {
     let max_id = read_out.filter(|_| post.out)?;
     Some(if post.id <= max_id {
-        "✓✓".fg(BLUE)
+        "✓✓".fg(pal().blue)
     } else {
-        "✓".fg(DIM)
+        "✓".fg(pal().dim)
     })
 }
 
@@ -825,15 +834,15 @@ fn bubble(
         post.sender
             .as_str()
             .bold()
-            .fg(if post.out { MINT } else { BLUE }),
-        format!("  {stamp}").fg(DIM),
+            .fg(if post.out { pal().mint } else { pal().blue }),
+        format!("  {stamp}").fg(pal().dim),
     ];
     if let Some(mark) = ticks(post, read_out) {
         header.extend([" ".into(), mark])
     }
     let mut lines = vec![Line::from(header)];
     if let Some(reply) = reply {
-        lines.push(Line::from(format!("↩ {reply}")).fg(BLUE))
+        lines.push(Line::from(format!("↩ {reply}")).fg(pal().blue))
     }
     let max = (width.saturating_mul(4) / 5).clamp(10, 76).min(width - 4);
     post_lines(post, &mut lines, max, 9);
@@ -883,11 +892,11 @@ mod tests {
             .unwrap();
         let cells = &terminal.backend().buffer().content;
         for (symbol, color) in [
-            ("▲", WARNING),
-            ("◆", AMBER),
-            ("✓", MINT),
-            ("?", BLUE),
-            ("•", DIM),
+            ("▲", pal().warning),
+            ("◆", pal().amber),
+            ("✓", pal().mint),
+            ("?", pal().blue),
+            ("•", pal().dim),
         ] {
             assert!(cells.iter().any(|c| c.symbol() == symbol
                 && c.fg == color
@@ -1155,8 +1164,16 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(52, 16)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let cells = &terminal.backend().buffer().content;
-        assert!(cells.iter().any(|c| c.symbol() == "╭" && c.fg == AMBER));
-        assert!(cells.iter().any(|c| c.symbol() == "🔥" && c.bg == MINT));
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "╭" && c.fg == pal().amber)
+        );
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "🔥" && c.bg == pal().mint)
+        );
         let screen = render(&mut app, 52, 16);
         for part in [
             "╭",

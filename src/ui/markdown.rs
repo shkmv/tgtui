@@ -1,5 +1,5 @@
 //! Compact display of raw Markdown in message text. Sending never goes through here.
-use super::{ACTIVE, AMBER, BLUE, DIM};
+use super::pal;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
 
@@ -108,13 +108,13 @@ impl Renderer {
         }
         self.started = true;
         for _ in 0..self.quotes {
-            self.line.push("▎ ".fg(DIM))
+            self.line.push("▎ ".fg(pal().dim))
         }
         if !self.lists.is_empty() {
             self.line.push(Span::raw("  ".repeat(self.lists.len() - 1)));
             let marker = self.marker.take().unwrap_or_else(|| "  ".into());
             self.seen.push_str(&marker);
-            self.line.push(marker.fg(BLUE))
+            self.line.push(marker.fg(pal().blue))
         }
         if self.code {
             self.line.push("  ".into())
@@ -173,14 +173,14 @@ impl Renderer {
             Event::Text(t) if self.code => {
                 // The last line break of a code block ends it, not an empty line.
                 let t = t.strip_suffix('\n').unwrap_or(&t);
-                self.text(t, Style::new().fg(AMBER));
+                self.text(t, Style::new().fg(pal().amber));
                 self.begin();
                 self.flush()
             }
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => self.text(&t, self.style()),
             Event::Code(t) => {
                 self.formatted = true;
-                self.text(&t, self.style().fg(AMBER).bg(ACTIVE))
+                self.text(&t, self.style().fg(pal().amber).bg(pal().active))
             }
             Event::SoftBreak | Event::HardBreak => {
                 self.begin();
@@ -189,7 +189,7 @@ impl Renderer {
             Event::Rule => {
                 self.flush();
                 self.begin();
-                self.line.push("────────".fg(DIM));
+                self.line.push("────────".fg(pal().dim));
                 self.flush()
             }
             _ => {}
@@ -206,7 +206,7 @@ impl Renderer {
             Tag::Paragraph | Tag::HtmlBlock => self.flush(),
             Tag::Heading { .. } => {
                 self.flush();
-                self.open(Style::new().fg(BLUE).bold())
+                self.open(Style::new().fg(pal().blue).bold())
             }
             Tag::BlockQuote(_) => {
                 self.flush();
@@ -240,7 +240,7 @@ impl Renderer {
             Tag::Strong => self.open(Style::new().bold()),
             Tag::Strikethrough => self.open(Style::new().crossed_out()),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.open(Style::new().fg(BLUE).underlined());
+                self.open(Style::new().fg(pal().blue).underlined());
                 self.links.push((dest_url.into_string(), String::new()))
             }
             _ => {}
@@ -283,7 +283,7 @@ impl Renderer {
                     if !url.is_empty() && url != label && format!("mailto:{label}") != url {
                         self.begin();
                         self.seen.push_str(&url);
-                        self.line.push(format!(" ({url})").fg(DIM))
+                        self.line.push(format!(" ({url})").fg(pal().dim))
                     }
                 }
             }
@@ -345,7 +345,7 @@ mod tests {
         assert!(styles[0].add_modifier.contains(Modifier::BOLD));
         assert!(styles[2].add_modifier.contains(Modifier::ITALIC));
         assert!(styles[4].add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(styles[6].bg, Some(ACTIVE));
+        assert_eq!(styles[6].bg, Some(pal().active));
         assert!(
             shown[0].spans[0]
                 .style

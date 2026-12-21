@@ -2,6 +2,7 @@ mod folders;
 mod photo;
 mod picker;
 mod summary;
+mod theme;
 mod ui;
 
 use crossterm::{
@@ -1586,6 +1587,8 @@ impl App {
         let mut native = false;
         let mut reading: Option<tokio::task::JoinHandle<Result<Receipt>>> = None;
         let mut retry = Instant::now();
+        let mut watch = theme::Watch::from_env();
+        watch.tick(Instant::now());
         'draw: loop {
             if native {
                 photo::clear_kitty()?;
@@ -1607,6 +1610,9 @@ impl App {
             }
             while !event::poll(Duration::from_millis(50))? {
                 let now = Instant::now();
+                if watch.tick(now) {
+                    continue 'draw;
+                }
                 let mut touched = false;
                 while let Ok(event) = live.try_recv() {
                     touched |= self.live(event, now);
@@ -1768,11 +1774,18 @@ impl App {
             {
                 self.status = "Открываю личную сводку…".into();
                 terminal.draw(|f| self.draw(f))?;
-                self.status =
-                    match summary::open(terminal, &client, &self.summaries, &self.chats[i]).await {
-                        Ok(()) => String::new(),
-                        Err(e) => e.to_string(),
-                    };
+                self.status = match summary::open(
+                    terminal,
+                    &client,
+                    &self.summaries,
+                    &self.chats[i],
+                    &mut watch,
+                )
+                .await
+                {
+                    Ok(()) => String::new(),
+                    Err(e) => e.to_string(),
+                };
                 continue;
             }
             let old_load = self.load;
