@@ -182,6 +182,9 @@ impl App {
             if self.editor && self.focus == Focus::Write {
                 self.draw_editor(f, main)
             }
+            if self.confirming() {
+                self.draw_forward(f, main)
+            }
         }
         let (mode, color) = if self.image.is_some() {
             (" PHOTO ", pal().blue)
@@ -189,6 +192,7 @@ impl App {
             (" g… ", pal().blue)
         } else {
             match self.focus {
+                _ if self.forward.is_some() => (" FORWARD ", pal().mint),
                 Focus::Write => (" INSERT ", pal().mint),
                 Focus::Search if self.picker.folders => (" FOLDERS ", pal().mint),
                 Focus::Search => (" SEARCH ", pal().amber),
@@ -206,6 +210,8 @@ impl App {
             t.hint_photo
         } else {
             match self.focus {
+                _ if self.confirming() => t.hint_forward,
+                Focus::Search if self.forward.is_some() => t.hint_forward_pick,
                 Focus::Chats => t.hint_chats,
                 Focus::Search => t.hint_search,
                 Focus::History if self.react.is_some() => t.hint_react,
@@ -327,6 +333,45 @@ impl App {
         f.set_cursor_position((text.x + x, text.y + (y - self.editor_top) as u16));
     }
 
+    /// Confirmation over `area` naming the destination and the forwarded message.
+    fn draw_forward(&self, f: &mut Frame, area: Rect) {
+        let Some(forward) = &self.forward else { return };
+        let Some((_, title)) = &forward.to else {
+            return;
+        };
+        let (w, h) = (area.width.min(64), area.height.min(6));
+        let popup = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(pal().blue))
+            .title(t().forward_title.fg(pal().blue).bold())
+            .bg(pal().active)
+            .fg(pal().text);
+        let inner = pad(block.inner(popup), 1);
+        f.render_widget(Clear, popup);
+        f.render_widget(block, popup);
+        let width = Span::raw(t().forward_dest)
+            .width()
+            .max(Span::raw(t().forward_message).width());
+        let label = |s: &str| format!("{s:<width$}  ").fg(pal().dim);
+        let lines = vec![
+            Line::from(vec![
+                label(t().forward_dest),
+                clean(title).fg(pal().blue).bold(),
+            ]),
+            Line::from(vec![
+                label(t().forward_message),
+                clean(&forward.snippet).into(),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
     fn draw_picker(&self, f: &mut Frame, area: Rect) {
         let picker = &self.picker;
         let wide = area.width >= 70;
@@ -361,6 +406,8 @@ impl App {
             .title(
                 if picker.folders {
                     t().folders
+                } else if self.forward.is_some() {
+                    t().forward_to
                 } else {
                     t().chat_search
                 }
@@ -2582,5 +2629,289 @@ mod tests {
         for raw in ru {
             assert_eq!(header(raw), raw);
         }
+    }
+
+    /// The fixture with ids 4..1 from the newest down, a draft in two chats and message 2
+    /// ("Анна: Поедем…") selected in the open chat 0.
+    fn forward_fixture() -> App {
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        app.chats[0].draft.insert("черновик");
+        app.chats[3].draft.insert("текст");
+        app.selected = 2;
+        app
+    }
+
+    #[tokio::test]
+    async fn forward_picks_destination_without_leaving_the_chat() {
+        use crate::{K, UNREPLY};
+        let client = test_client();
+        let mut app = forward_fixture();
+        let source = app.chats[0].peer;
+        // Only history starts a forward; the list and input keep the key.
+        app.focus = Focus::Chats;
+        app.key(&client, K::Char('F')).await.unwrap();
+        assert!(app.forward.is_none() && app.focus == Focus::Chats);
+        app.focus = Focus::Write;
+        for c in ['F', 'А'] {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        assert!(app.forward.is_none() && app.chats[0].draft.text == "черновикFА");
+        app.chats[0].draft = Default::default();
+        app.chats[0].draft.insert("черновик");
+        app.focus = Focus::History;
+
+        let key = app.normal_key(K::Char('А'));
+        assert_eq!(key, K::Char('F'));
+        app.key(&client, key).await.unwrap();
+        assert!(app.focus == Focus::Search && app.overlay() && !app.confirming());
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Переслать в") && screen.contains("FORWARD"));
+        assert!(screen.contains("Enter выбрать") && screen.contains("Esc отмена"));
+        // Esc cancels the whole forward and returns to the same message.
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.forward.is_none() && app.focus == Focus::History);
+        assert_eq!((app.folder, app.index(), app.selected), (0, Some(0), 2));
+
+        app.key(&client, K::Char('F')).await.unwrap();
+        app.paste("клуб");
+        // A list reload while picking keeps the hit on its chat.
+        let mut chats = fixture().chats;
+        chats.rotate_left(2);
+        app.set_chats(chats);
+        let hit = app.picker.current().unwrap().index;
+        assert_eq!(app.chats[hit].title, "Книжный клуб");
+        app.key(&client, K::Enter).await.unwrap();
+        assert!(app.confirming() && app.focus == Focus::History);
+        let forward = app.forward.as_ref().unwrap();
+        assert_eq!((forward.from, forward.msg), (source, 2));
+        let to = forward.to.as_ref().unwrap();
+        assert_eq!(to.1, "Книжный клуб");
+        // The open chat, folder, selection and drafts stay put.
+        let open = app.index().unwrap();
+        assert_eq!(app.chats[open].peer.id, source.id);
+        assert_eq!((app.folder, app.selected), (0, 2));
+        assert_eq!(app.chats[open].draft.text, "черновик");
+        assert_eq!(app.chats[hit].draft.text, "текст");
+
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Пересылка") && screen.contains("Куда  Книжный клуб"));
+        assert!(screen.contains("Что   Анна: Поедем сегодня"));
+        assert!(screen.contains("F2 переслать") && screen.contains("FORWARD"));
+
+        // Every other key, Enter and paste do nothing while the confirmation is open.
+        for c in "qsrRieyjk/fgG[]u".chars() {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        for key in [
+            K::Enter,
+            K::Tab,
+            K::Left,
+            K::Down,
+            K::F(5),
+            K::F(3),
+            UNREPLY,
+        ] {
+            app.key(&client, key).await.unwrap();
+        }
+        app.paste("вставка\n");
+        assert!(app.confirming() && app.overlay() && !app.pending_g);
+        assert!(app.focus == Focus::History && app.react.is_none() && app.image.is_none());
+        assert_eq!((app.folder, app.index(), app.selected), (0, Some(open), 2));
+        assert_eq!(app.chats[open].draft.text, "черновик");
+        assert_eq!(app.picker.query.text, "клуб");
+
+        // Reloads of the list and the history do not retarget the forward.
+        let mut chats = fixture().chats;
+        chats.reverse();
+        app.set_chats(chats);
+        app.apply_history(crate::Batch {
+            posts: vec![post("Анна", "новое")],
+            more: false,
+            emoji: Default::default(),
+        });
+        let forward = app.forward.as_ref().unwrap();
+        assert_eq!((forward.from.id, forward.msg), (source.id, 2));
+        assert_eq!(forward.to.as_ref().unwrap().1, "Книжный клуб");
+        assert!(render(&mut app, 100, 24).contains("Анна: Поедем сегодня"));
+
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.forward.is_none() && !app.overlay() && app.focus == Focus::History);
+    }
+
+    #[tokio::test]
+    async fn offline_forward_is_not_retried() {
+        use crate::{Forward, K};
+        let client = test_client();
+        let mut app = forward_fixture();
+        app.forward = Some(Forward {
+            from: app.chats[0].peer,
+            msg: 2,
+            snippet: "Анна: Поедем".into(),
+            to: Some((app.chats[3].peer, app.chats[3].title.clone())),
+        });
+        // Without a connection the outcome is unknown: the confirmation closes, the list
+        // reloads and no retry is offered.
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
+                .await;
+        let e = sent.expect("no answer in time").unwrap_err();
+        assert_eq!(e.to_string(), "Проверьте историю перед повторной отправкой");
+        assert!(app.forward.is_none() && !app.overlay() && app.stale);
+        assert_eq!(app.chats[3].unread, 0);
+    }
+
+    #[test]
+    fn forward_results() {
+        use crate::{
+            Forward,
+            i18n::{Lang, scoped},
+        };
+        use grammers_client::{InvocationError, sender::RpcError};
+        let rpc = |name: &str| {
+            Err(InvocationError::Rpc(RpcError {
+                code: 400,
+                name: name.into(),
+                value: None,
+                caused_by: None,
+            }))
+        };
+        let confirm = |app: &mut App, to: usize| {
+            app.forward = Some(Forward {
+                from: app.chats[0].peer,
+                msg: 2,
+                snippet: "Анна: Поедем".into(),
+                to: Some((app.chats[to].peer, app.chats[to].title.clone())),
+            })
+        };
+        let mut app = forward_fixture();
+
+        // Success lifts the destination, the open chat and its draft stay.
+        confirm(&mut app, 3);
+        let sent = Post {
+            id: 50,
+            ..post("Вы", "Поедем сегодня")
+        };
+        app.forwarded(Ok(Some(sent.clone()))).unwrap();
+        assert!(app.forward.is_none() && app.dirty && !app.repoll);
+        assert_eq!(app.chats[3].top, 50);
+        assert_eq!(app.chats[3].unread, 0);
+        assert_eq!(app.status, "Сообщение переслано · Книжный клуб");
+        assert_eq!((app.index(), app.selected), (Some(0), 2));
+        assert_eq!(app.chats[3].draft.text, "текст");
+        // The live copy of the same message is not counted again.
+        assert!(!app.arrived(3, sent));
+        // A copy Telegram marks incoming, as in Saved Messages, is still not unread.
+        confirm(&mut app, 3);
+        app.chats[3].read_until = 0;
+        app.forwarded(Ok(Some(Post {
+            id: 52,
+            out: false,
+            ..post("Вы", "в избранное")
+        })))
+        .unwrap();
+        assert_eq!((app.chats[3].top, app.chats[3].unread), (52, 0));
+        assert!(app.chats[3].last.as_ref().is_some_and(|p| p.out));
+
+        // Into the open chat the history is polled again.
+        confirm(&mut app, 0);
+        app.forwarded(Ok(Some(Post {
+            id: 51,
+            ..post("Вы", "x")
+        })))
+        .unwrap();
+        assert!(app.repoll && app.chats[0].top == 51);
+
+        // Telegram answered without the copy: the list reloads, no retry is offered.
+        confirm(&mut app, 3);
+        app.forwarded(Ok(None)).unwrap();
+        assert!(app.forward.is_none() && app.stale);
+        assert!(app.status.starts_with("Telegram не подтвердил"));
+
+        confirm(&mut app, 3);
+        let e = app.forwarded(rpc("CHAT_FORWARDS_RESTRICTED")).unwrap_err();
+        assert_eq!(e.to_string(), "Пересылка из этого чата запрещена");
+        assert!(app.forward.is_none());
+        for name in [
+            "CHAT_WRITE_FORBIDDEN",
+            "CHAT_SEND_PHOTOS_FORBIDDEN",
+            "USER_IS_BLOCKED",
+        ] {
+            confirm(&mut app, 3);
+            let e = app.forwarded(rpc(name)).unwrap_err();
+            assert_eq!(e.to_string(), "Нет права писать · Книжный клуб");
+            assert!(app.forward.is_none());
+        }
+        // Other Telegram rejections keep the confirmation open for another try.
+        confirm(&mut app, 3);
+        app.stale = false;
+        let e = app.forwarded(rpc("MESSAGE_ID_INVALID")).unwrap_err();
+        assert!(e.to_string().starts_with("Ошибка пересылки · "));
+        assert!(app.confirming() && !app.stale);
+        // A lost answer may hide a delivered copy: closed like a timeout, no retry.
+        let server = |code: i32, name: &str| {
+            InvocationError::Rpc(RpcError {
+                code,
+                name: name.into(),
+                value: None,
+                caused_by: None,
+            })
+        };
+        for e in [
+            InvocationError::Dropped("offline"),
+            InvocationError::Io(std::io::ErrorKind::ConnectionReset.into()),
+            server(400, "RANDOM_ID_DUPLICATE"),
+            server(500, "RANDOM_ID_DUPLICATE"),
+            server(500, "INTERDC_CALL_ERROR"),
+            server(503, "Timeout"),
+            server(-503, "Timedout"),
+        ] {
+            confirm(&mut app, 0);
+            app.stale = false;
+            app.repoll = false;
+            let e = app.forwarded(Err(e)).unwrap_err();
+            assert_eq!(e.to_string(), "Проверьте историю перед повторной отправкой");
+            assert!(app.forward.is_none() && app.stale && app.repoll);
+        }
+        // The timeout path closes the same way; the repoll is only for the open destination.
+        for (to, repoll) in [(0, true), (3, false)] {
+            confirm(&mut app, to);
+            app.stale = false;
+            app.repoll = false;
+            assert_eq!(
+                app.forward_lost(),
+                "Проверьте историю перед повторной отправкой"
+            );
+            assert!(app.forward.is_none() && app.stale && app.repoll == repoll);
+        }
+        // Without a forward nothing happens.
+        app.forward = None;
+        app.status.clear();
+        app.forwarded(Ok(None)).unwrap();
+        assert!(app.status.is_empty());
+
+        let _en = scoped(Lang::En);
+        let mut app = forward_fixture();
+        confirm(&mut app, 3);
+        app.forwarded(Ok(None)).unwrap();
+        assert_eq!(
+            app.status,
+            "Telegram did not confirm the forward, check the chat · Книжный клуб"
+        );
+        confirm(&mut app, 3);
+        app.status.clear();
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains(" Forward ") && screen.contains("To       Книжный клуб"));
+        assert!(screen.contains("F2 forward") && screen.contains("Esc cancel"));
+        app.forward.as_mut().unwrap().to = None;
+        app.focus = Focus::Search;
+        app.picker
+            .open(Focus::History, false, &app.chats, &app.folders);
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Forward to") && screen.contains("Enter choose"));
     }
 }

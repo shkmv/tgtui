@@ -16,7 +16,7 @@ use grammers_client::{
     media::Media,
     message::{InputMessage, Message},
     peer::{Dialog, Peer},
-    sender::UpdatesConfiguration,
+    sender::{InvocationError, UpdatesConfiguration},
     tl,
     update::Update,
 };
@@ -135,6 +135,17 @@ struct React {
     msg: i32,
     /// Index in `REACTIONS`; `REACTIONS.len()` removes the own reaction.
     choice: usize,
+}
+
+/// One message being forwarded, pinned to its source chat and id and, once chosen, to the
+/// destination, so list refreshes and history reloads cannot retarget it.
+struct Forward {
+    from: PeerRef,
+    msg: i32,
+    /// Short preview of the source message for the confirmation.
+    snippet: String,
+    /// Destination and its title; `None` while the chat picker is open.
+    to: Option<(PeerRef, String)>,
 }
 
 /// Applies a confirmed own reaction: the previous one is replaced, `None` removes it.
@@ -878,6 +889,7 @@ struct App {
     emoji: HashMap<i64, String>,
     bell: Bell,
     react: Option<React>,
+    forward: Option<Forward>,
     /// A confirmed reaction makes the in-flight history poll stale.
     repoll: bool,
     /// The draft is edited in the popup editor.
@@ -1141,6 +1153,98 @@ impl App {
             set_own(&mut post.reactions, emoji)
         }
     }
+    /// A photo, the reaction picker or a forward owns the keys, so `q`, `s` and `r` stay inert.
+    fn overlay(&self) -> bool {
+        self.image.is_some() || self.react.is_some() || self.forward.is_some()
+    }
+    /// The forward confirmation is open: only F2 and Esc act.
+    fn confirming(&self) -> bool {
+        self.forward.as_ref().is_some_and(|f| f.to.is_some())
+    }
+    async fn forward_key(&mut self, client: &Client, key: K) -> Result<()> {
+        match key {
+            K::Esc => self.forward = None,
+            SEND => {
+                let Some(Forward {
+                    from,
+                    msg,
+                    to: Some((to, _)),
+                    ..
+                }) = self.forward
+                else {
+                    return Ok(());
+                };
+                let result = client.forward_messages(to, &[msg], from).await;
+                let post = result.map(|sent| sent.into_iter().next().flatten().map(Post::from));
+                self.forwarded(post)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Applies the answer to the confirmed forward. Only a definite Telegram rejection that
+    /// a retry may fix keeps it open; a lost answer closes it like a timeout.
+    fn forwarded(
+        &mut self,
+        result: std::result::Result<Option<Post>, InvocationError>,
+    ) -> Result<()> {
+        let Some((to, title)) = self.forward.as_ref().and_then(|f| f.to.clone()) else {
+            return Ok(());
+        };
+        let open = self.index().is_some_and(|i| self.chats[i].peer.id == to.id);
+        if let Err(e) = &result {
+            let unknown = match e {
+                InvocationError::Rpc(rpc) => {
+                    rpc.code >= 500 || rpc.code < 0 || e.is("RANDOM_ID_DUPLICATE")
+                }
+                _ => true,
+            };
+            if unknown {
+                return Err(self.forward_lost().into());
+            }
+            const REFUSED: [&str; 5] = [
+                "*_FORBIDDEN",
+                "CHAT_ADMIN_REQUIRED",
+                "USER_BANNED_IN_CHANNEL",
+                "USER_IS_BLOCKED",
+                "YOU_BLOCKED_USER",
+            ];
+            let refused = REFUSED.iter().any(|name| e.is(name));
+            return Err(if e.is("CHAT_FORWARDS_RESTRICTED") {
+                self.forward = None;
+                t().forward_protected.into()
+            } else if refused {
+                self.forward = None;
+                format!("{} · {title}", t().forward_forbidden).into()
+            } else {
+                format!("{} · {e}", t().forward_failed).into()
+            });
+        }
+        self.forward = None;
+        // A history poll started before the forward would miss the copy in the open chat.
+        self.repoll |= open;
+        if let Ok(Some(mut post)) = result {
+            // Our copy, even where Telegram marks it incoming like in Saved Messages.
+            post.out = true;
+            if let Some(i) = self.find(to.id) {
+                self.arrived(i, post);
+            }
+            self.status = format!("{} · {title}", t().forward_done);
+        } else {
+            // The request went through, so the destination may have the copy anyway.
+            self.stale = true;
+            self.status = format!("{} · {title}", t().forward_unconfirmed);
+        }
+        Ok(())
+    }
+    /// The forward may have reached Telegram: a blind retry could send it twice, so the
+    /// confirmation closes and the lists reload.
+    fn forward_lost(&mut self) -> &'static str {
+        let to = self.forward.take().and_then(|f| f.to).map(|(to, _)| to.id);
+        self.stale = true;
+        self.repoll |= to.is_some() && self.index().map(|i| self.chats[i].peer.id) == to;
+        t().check_history
+    }
     fn jump(&mut self, load: Load) {
         // The picker's message leaves the screen with the history.
         self.react = None;
@@ -1328,7 +1432,10 @@ impl App {
     }
     fn normal_key(&mut self, key: K) -> K {
         let pending = std::mem::take(&mut self.pending_g);
-        if self.image.is_some() || matches!(self.focus, Focus::Write | Focus::Search) {
+        if self.image.is_some()
+            || self.forward.is_some()
+            || matches!(self.focus, Focus::Write | Focus::Search)
+        {
             return key;
         }
         match key {
@@ -1346,6 +1453,7 @@ impl App {
             K::Char('ф') => K::Char('a'),
             K::Char('к') => K::Char('r'),
             K::Char('К') => K::Char('R'),
+            K::Char('А') => K::Char('F'),
             K::Char('у') => K::Char('e'),
             K::Char('н') => K::Char('y'),
             K::Char('й') => K::Char('q'),
@@ -1362,6 +1470,9 @@ impl App {
         }
         if self.react.is_some() {
             return self.react_key(client, key).await;
+        }
+        if self.confirming() {
+            return self.forward_key(client, key).await;
         }
         let index = self.index();
         if matches!(self.focus, Focus::Chats | Focus::History) {
@@ -1442,10 +1553,18 @@ impl App {
                 }
             }
             Focus::Search => match key {
-                K::Esc => self.focus = self.picker.previous,
+                K::Esc => {
+                    self.forward = None;
+                    self.focus = self.picker.previous
+                }
                 K::Enter if let Some(hit) = self.picker.current() => {
                     let i = hit.index;
-                    if self.picker.folders {
+                    if let Some(forward) = &mut self.forward {
+                        // Only the destination is chosen: the open chat, folder and drafts stay.
+                        let chat = &self.chats[i];
+                        forward.to = Some((chat.peer, chat.title.clone()));
+                        self.focus = self.picker.previous;
+                    } else if self.picker.folders {
                         self.switch_folder(i);
                     } else {
                         if let Some(pos) =
@@ -1501,6 +1620,21 @@ impl App {
                     self.focus = Focus::Write;
                 }
                 UNREPLY if let Some(i) = index => self.chats[i].draft.reply = None,
+                K::Char('F')
+                    if let Some(post) = (self.posts.as_ref())
+                        .and_then(|p| p.get(self.selected))
+                        .filter(|p| p.id > 0) =>
+                {
+                    self.forward = Some(Forward {
+                        from: self.chats[index.unwrap()].peer,
+                        msg: post.id,
+                        snippet: quote(post),
+                        to: None,
+                    });
+                    self.picker
+                        .open(Focus::History, false, &self.chats, &self.folders);
+                    self.focus = Focus::Search;
+                }
                 K::Char('e')
                     if let Some(post) = (self.posts.as_ref())
                         .and_then(|p| p.get(self.selected))
@@ -1772,8 +1906,7 @@ impl App {
                     };
                     if ctrl_c(&k)
                         || matches!(self.focus, Focus::Chats | Focus::History)
-                            && self.image.is_none()
-                            && self.react.is_none()
+                            && !self.overlay()
                             && code == K::Char('q')
                     {
                         return Ok(());
@@ -1788,8 +1921,7 @@ impl App {
             };
             if matches!(key, K::Char('s' | 'ы'))
                 && matches!(self.focus, Focus::History | Focus::Chats)
-                && self.image.is_none()
-                && self.react.is_none()
+                && !self.overlay()
                 && let Some(i) = self.index()
             {
                 self.status = t().opening_summary.into();
@@ -1810,13 +1942,15 @@ impl App {
             }
             let old_load = self.load;
             let sending = self.focus == Focus::Write && !self.markdown && key == SEND;
-            let refresh = self.image.is_none()
-                && self.react.is_none()
+            let forwarding = self.image.is_none() && self.confirming() && key == SEND;
+            let refresh = !self.overlay()
                 && matches!(self.focus, Focus::History | Focus::Chats)
                 && matches!(key, K::Char('r') | K::F(5));
             if self.image.is_none() {
                 self.status = if sending {
                     t().sending
+                } else if forwarding {
+                    t().forwarding
                 } else if refresh {
                     t().refreshing
                 } else if self.react.is_some() && key == K::Enter {
@@ -1842,7 +1976,9 @@ impl App {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.status = e.to_string(),
                 Err(_) => {
-                    self.status = if sending {
+                    self.status = if forwarding {
+                        self.forward_lost()
+                    } else if sending {
                         t().check_history
                     } else {
                         t().timed_out
