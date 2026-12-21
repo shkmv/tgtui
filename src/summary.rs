@@ -224,7 +224,7 @@ pub async fn open(
         if key.kind != event::KeyEventKind::Press {
             continue;
         }
-        if key.modifiers.contains(event::KeyModifiers::CONTROL) && key.code == K::Char('c') {
+        if crate::ctrl_c(&key) {
             return Ok(());
         }
         match key.code {

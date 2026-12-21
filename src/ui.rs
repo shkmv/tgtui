@@ -223,9 +223,11 @@ impl App {
                         .index()
                         .is_some_and(|i| self.chats[i].draft.reply.is_some()) =>
                 {
-                    "Enter ответить   Ctrl+X без ответа   Ctrl+E редактор   Esc свернуть   Tab чаты"
+                    "F2 ответить   Enter строка   Ctrl+X без ответа   Ctrl+E редактор   Esc свернуть   Tab чаты"
                 }
-                Focus::Write => "Enter отправить   Ctrl+E редактор   Esc свернуть   Tab чаты",
+                Focus::Write => {
+                    "F2 отправить   Enter строка   Ctrl+E редактор   Esc свернуть   Tab чаты"
+                }
             }
         };
         if !self.status.is_empty() {
@@ -1441,11 +1443,9 @@ mod tests {
         app.key(&client, K::Esc).await.unwrap();
         app.key(&client, K::Char('R')).await.unwrap();
         // Without a connection the send fails and keeps both the text and the target.
-        let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            app.key(&client, K::Enter),
-        )
-        .await;
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
+                .await;
         assert!(!matches!(sent, Ok(Ok(()))));
         assert_eq!(app.chats[0].draft.text, "Д");
         assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
@@ -1492,6 +1492,64 @@ mod tests {
         assert!(!app.editor);
         app.key(&client, K::Esc).await.unwrap();
         assert!(app.focus == Focus::History);
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+    }
+
+    #[tokio::test]
+    async fn plain_enter_never_sends() {
+        use crate::{EDITOR, K, SEND, ctrl_key};
+        let client = test_client();
+        let mut app = fixture();
+        app.posts.as_mut().unwrap()[0].id = 7;
+        app.selected = 0;
+        app.key(&client, K::Char('R')).await.unwrap();
+        // Enter touches no network, so it finishes at once in INSERT and in the editor.
+        for key in [K::Char('а'), K::Enter, K::Enter, K::Char('б')] {
+            let key = app.normal_key(key);
+            let done =
+                tokio::time::timeout(std::time::Duration::from_secs(1), app.key(&client, key));
+            done.await.unwrap().unwrap();
+        }
+        assert_eq!(app.chats[0].draft.text, "а\n\nб");
+        assert!(app.focus == Focus::Write && !app.editor && app.status.is_empty());
+        assert!(render(&mut app, 80, 24).contains("Enter строка"));
+        app.key(&client, EDITOR).await.unwrap();
+        app.chats[0].draft.cursor = 0;
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.chats[0].draft.text, "\nа\n\nб");
+        assert!(app.editor && app.focus == Focus::Write);
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+        // Ctrl+Enter and F2 send in INSERT, Ctrl+Enter elsewhere stays Enter.
+        assert!(ctrl_key(Focus::Write, K::Enter) == SEND && SEND == K::F(2));
+        for focus in [Focus::Chats, Focus::History, Focus::Search] {
+            assert!(ctrl_key(focus, K::Enter) == K::Enter);
+        }
+        assert!(ctrl_key(Focus::Write, K::Char('e')) == EDITOR);
+        assert!(ctrl_key(Focus::Write, K::Char('j')) == K::Null);
+        // Russian layout: Ctrl+т/о/з/л move in search, Ctrl+з opens it.
+        for key in ['n', 'j', 'т', 'о'] {
+            assert!(ctrl_key(Focus::Search, K::Char(key)) == K::Down);
+        }
+        for key in ['p', 'k', 'з', 'л'] {
+            assert!(ctrl_key(Focus::Search, K::Char(key)) == K::Up);
+        }
+        for focus in [Focus::Chats, Focus::History] {
+            assert!(ctrl_key(focus, K::Char('p')) == K::Char('/'));
+            assert!(ctrl_key(focus, K::Char('з')) == K::Char('/'));
+        }
+        assert!(ctrl_key(Focus::Write, K::Char('з')) == K::Null);
+        // Ctrl+C quits on both layouts, plain c and с do not.
+        use crossterm::event::{KeyEvent, KeyModifiers as Mod};
+        let quits = |key, mods| crate::ctrl_c(&KeyEvent::new(K::Char(key), mods));
+        for key in ['c', 'с'] {
+            assert!(quits(key, Mod::CONTROL) && !quits(key, Mod::NONE));
+        }
+        // Inline F2 sends: without a connection it fails and keeps the text and target.
+        app.key(&client, EDITOR).await.unwrap();
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, SEND)).await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert_eq!(app.chats[0].draft.text, "\nа\n\nб");
         assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
     }
 

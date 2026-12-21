@@ -533,6 +533,29 @@ const LOST: &str = "Нет живых обновлений";
 const UNREPLY: K = K::Char('\u{18}');
 /// Ctrl+E opens or collapses the popup editor in INSERT.
 const EDITOR: K = K::Char('\u{5}');
+/// F2, or Ctrl+Enter when the terminal reports it, sends the draft in INSERT.
+/// Plain Enter always starts a new line.
+const SEND: K = K::F(2);
+
+/// Key code for Ctrl+`code` in `focus`.
+fn ctrl_key(focus: Focus, code: K) -> K {
+    match (focus, code) {
+        (Focus::Search, K::Char('n' | 'j' | 'т' | 'о')) => K::Down,
+        (Focus::Search, K::Char('p' | 'k' | 'з' | 'л')) => K::Up,
+        (Focus::Chats | Focus::History, K::Char('p' | 'з')) => K::Char('/'),
+        (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
+        (Focus::Write, K::Char('e' | 'у')) => EDITOR,
+        (Focus::Write, K::Enter) => SEND,
+        // Unbound Ctrl+letter must not type or trigger the plain letter.
+        (_, K::Char(_)) => K::Null,
+        (_, key) => key,
+    }
+}
+
+/// Ctrl+C quits, also on the Russian layout.
+fn ctrl_c(key: &event::KeyEvent) -> bool {
+    key.modifiers.contains(Mod::CONTROL) && matches!(key.code, K::Char('c' | 'с'))
+}
 
 /// Live Telegram event, converted off the UI task.
 enum Live {
@@ -1403,8 +1426,8 @@ impl App {
                     K::Tab => self.focus = Focus::Chats,
                     UNREPLY => draft.reply = None,
                     K::F(3) => {}
-                    K::F(2) if self.editor => self.send(client, i).await?,
-                    K::Enter if !self.editor => self.send(client, i).await?,
+                    SEND => self.send(client, i).await?,
+                    K::Enter => draft.insert("\n"),
                     _ if self.editor => draft.edit_key(key, self.editor_width),
                     _ => draft.key(key),
                 }
@@ -1717,20 +1740,11 @@ impl App {
             let key = match event::read()? {
                 Event::Key(k) if k.kind != event::KeyEventKind::Release => {
                     let code = if k.modifiers.contains(Mod::CONTROL) && self.image.is_none() {
-                        match (self.focus, k.code) {
-                            (Focus::Search, K::Char('n' | 'j')) => K::Down,
-                            (Focus::Search, K::Char('p' | 'k')) => K::Up,
-                            (Focus::Chats | Focus::History, K::Char('p')) => K::Char('/'),
-                            (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
-                            (Focus::Write, K::Char('e' | 'у')) => EDITOR,
-                            // Unbound Ctrl+letter must not type or trigger the plain letter.
-                            (_, K::Char(_)) => K::Null,
-                            (_, key) => key,
-                        }
+                        ctrl_key(self.focus, k.code)
                     } else {
                         self.normal_key(k.code)
                     };
-                    if k.modifiers.contains(Mod::CONTROL) && k.code == K::Char('c')
+                    if ctrl_c(&k)
                         || matches!(self.focus, Focus::Chats | Focus::History)
                             && self.image.is_none()
                             && self.react.is_none()
@@ -1762,9 +1776,7 @@ impl App {
                 continue;
             }
             let old_load = self.load;
-            let sending = self.focus == Focus::Write
-                && !self.markdown
-                && key == if self.editor { K::F(2) } else { K::Enter };
+            let sending = self.focus == Focus::Write && !self.markdown && key == SEND;
             let refresh = self.image.is_none()
                 && self.react.is_none()
                 && matches!(self.focus, Focus::History | Focus::Chats)
@@ -1840,9 +1852,28 @@ async fn main() -> Result<()> {
         ratatui::restore();
         return Err(error.into());
     }
+    // Lets terminals with the kitty keyboard protocol report Ctrl+Enter apart from Enter.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            io::stdout(),
+            event::PushKeyboardEnhancementFlags(
+                event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        )
+        .is_ok();
+    if enhanced {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
+            hook(info)
+        }));
+    }
     let result = app.run(&mut terminal, client, live).await;
     if app.image.is_some() && photo::kitty_size().is_some() {
         let _ = photo::clear_kitty();
+    }
+    if enhanced {
+        let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
     }
     ratatui::restore();
     execute!(io::stdout(), event::DisableBracketedPaste)?;
