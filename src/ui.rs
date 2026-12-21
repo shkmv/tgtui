@@ -463,7 +463,9 @@ impl App {
             if !badge.is_empty() {
                 f.render_widget(badge.fg(BASE).bg(BLUE).bold(), badge_area)
             }
-            if !chat.draft.text.is_empty() {
+            if self.typing.contains_key(&chat.peer.id) {
+                f.render_widget("печатает…".fg(MINT).italic(), preview)
+            } else if !chat.draft.text.is_empty() {
                 f.render_widget(
                     Line::from(vec![
                         "Черновик  ".yellow(),
@@ -472,14 +474,16 @@ impl App {
                     preview,
                 )
             } else if let Some(post) = &chat.last {
-                f.render_widget(
-                    Line::from(vec![
-                        if post.out { "Вы  " } else { "" }.fg(MINT),
-                        if post.forward.is_some() { "↪ " } else { "" }.fg(AMBER),
-                        clean(&post.text).fg(muted),
-                    ]),
-                    preview,
-                )
+                let mut spans = Vec::new();
+                if let Some(mark) = ticks(post, chat.private().then_some(chat.read_out)) {
+                    spans.extend([mark, " ".into()])
+                }
+                spans.extend([
+                    if post.out { "Вы  " } else { "" }.fg(MINT),
+                    if post.forward.is_some() { "↪ " } else { "" }.fg(AMBER),
+                    clean(&post.text).fg(muted),
+                ]);
+                f.render_widget(Line::from(spans), preview)
             }
         }
     }
@@ -503,13 +507,17 @@ impl App {
             Constraint::Length(if r.height < 10 { 1 } else { rows + 2 }),
         ])
         .areas(r);
-        f.render_widget(
+        let mut title = vec![
             chat.title
                 .as_str()
                 .bold()
                 .fg(if focused { BLUE } else { TEXT }),
-            pad(row(head, 1), 2),
-        );
+        ];
+        if self.typing.contains_key(&chat.peer.id) {
+            title.push("  печатает…".fg(MINT).italic())
+        }
+        f.render_widget(Line::from(title), pad(row(head, 1), 2));
+        let read_out = chat.private().then_some(chat.read_out);
         let field = pad(input, 2).inner(Margin::new(0, if input.height > 2 { 1 } else { 0 }));
         fill(f, field, if writing { ACTIVE } else { PANEL });
         f.render_widget(" ›".fg(BLUE), field);
@@ -544,7 +552,7 @@ impl App {
         let mut used = 0usize;
         let mut cards = Vec::new();
         for (idx, post) in posts.iter().enumerate().skip(self.bottom) {
-            let (msg, w, h) = bubble(post, body.width, today);
+            let (msg, w, h) = bubble(post, body.width, today, read_out);
             cards.push((msg, w, h));
             used += usize::from(h) + 1;
             if idx == selected {
@@ -653,15 +661,34 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
     }
 }
 
-fn bubble(post: &Post, width: u16, today: jiff::civil::Date) -> (Paragraph<'_>, u16, u16) {
+/// Sent ✓ or read ✓✓ mark for an outgoing message, given the peer's read boundary.
+fn ticks(post: &Post, read_out: Option<i32>) -> Option<Span<'static>> {
+    let max_id = read_out.filter(|_| post.out)?;
+    Some(if post.id <= max_id {
+        "✓✓".fg(BLUE)
+    } else {
+        "✓".fg(DIM)
+    })
+}
+
+fn bubble(
+    post: &Post,
+    width: u16,
+    today: jiff::civil::Date,
+    read_out: Option<i32>,
+) -> (Paragraph<'_>, u16, u16) {
     let stamp = date(post.date, today, "%d.%m %H:%M");
-    let mut lines = vec![Line::from(vec![
+    let mut header = vec![
         post.sender
             .as_str()
             .bold()
             .fg(if post.out { MINT } else { BLUE }),
         format!("  {stamp}").fg(DIM),
-    ])];
+    ];
+    if let Some(mark) = ticks(post, read_out) {
+        header.extend([" ".into(), mark])
+    }
+    let mut lines = vec![Line::from(header)];
     let max = (width.saturating_mul(4) / 5).clamp(10, 76).min(width - 4);
     post_lines(post, &mut lines, max, 9);
     let w = lines
@@ -806,6 +833,9 @@ mod tests {
                 },
                 title: title.into(),
                 read_until: 0,
+                read_out: 0,
+                bumped: 0,
+                top: 1,
                 unread: if i == 1 { 12 } else { 0 },
                 last: Some(post(title, text)),
                 draft: Draft::default(),
@@ -1108,6 +1138,7 @@ mod tests {
     fn read_only_open_history_and_keep_chat_after_filter_change() {
         let mut app = fixture();
         app.chats[0].unread = 2;
+        app.chats[0].top = 3;
         app.chats[0].info.marked = true;
         app.rebuild_folders(None);
         app.folder = app.folders.iter().position(|f| f.id == -1).unwrap();
@@ -1275,6 +1306,273 @@ mod tests {
         app.key(&client, K::Enter).await.unwrap();
         assert_eq!(app.index(), Some(4));
         assert!(app.focus == Focus::History);
+    }
+
+    fn incoming(app: &App, chat: usize, id: i32) -> crate::Live {
+        crate::Live::Message {
+            peer: app.chats[chat].peer.id,
+            post: Box::new(Post {
+                id,
+                ..post(&app.chats[chat].title, "Новое")
+            }),
+            edited: false,
+        }
+    }
+
+    #[test]
+    fn live_messages_update_list_and_keep_selection() {
+        use crate::Live;
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        app.chats[3].info.pinned = true;
+        app.rebuild_folders(None);
+        assert_eq!(app.folders[0].rows, [3, 0, 1, 2, 4]);
+        app.folders[0].row = 1;
+        assert_eq!(app.index(), Some(0));
+        // Another chat moves under the pinned one, the open chat stays selected.
+        assert!(!app.live(incoming(&app, 2, 5), now));
+        assert!(!app.live(incoming(&app, 2, 5), now));
+        assert_eq!(app.chats[2].unread, 1);
+        assert!(app.dirty);
+        app.update_folders();
+        assert_eq!(app.folders[0].rows, [3, 2, 0, 1, 4]);
+        assert_eq!(app.index(), Some(0));
+        assert!(
+            app.folders
+                .iter()
+                .any(|f| f.title == "Непрочитанные" && f.rows == [2, 1])
+        );
+        assert!(render(&mut app, 96, 30).contains("Новое"));
+        // Read on another device.
+        app.dirty = false;
+        let peer = app.chats[2].peer.id;
+        app.live(
+            Live::ReadInbox {
+                peer,
+                max_id: 5,
+                unread: 0,
+            },
+            now,
+        );
+        assert!(app.dirty && app.chats[2].unread == 0 && app.chats[2].read_until == 5);
+        // Only messages in the open chat ask for history.
+        assert!(app.live(incoming(&app, 0, 7), now));
+        assert!(app.live(Live::Deleted(None), now));
+        assert!(!app.live(Live::Deleted(Some(peer)), now));
+        // A chat outside the list falls back to a full reload.
+        let mut unknown = incoming(&app, 4, 9);
+        if let Live::Message { peer, .. } = &mut unknown {
+            *peer = grammers_session::types::PeerId::user(99).unwrap()
+        }
+        assert!(!app.stale && !app.live(unknown, now) && app.stale);
+        // Search keeps its query and selected hit across a rebuild.
+        app.picker
+            .open(Focus::History, false, &app.chats, &app.folders);
+        app.focus = Focus::Search;
+        app.picker.query.insert("клуб");
+        app.picker.update(&app.chats, &app.folders);
+        app.live(incoming(&app, 4, 11), now);
+        app.update_folders();
+        assert_eq!(app.picker.current().unwrap().index, 3);
+        assert_eq!(app.picker.query.text, "клуб");
+    }
+
+    #[test]
+    fn private_outgoing_read_marks() {
+        let mut app = fixture();
+        for (p, id) in app.posts.as_mut().unwrap().iter_mut().zip([4, 3, 2, 1]) {
+            p.id = id
+        }
+        app.chats[0].read_out = 1;
+        let ticks = |screen: String| screen.matches('✓').count();
+        assert_eq!(ticks(render(&mut app, 96, 30)), 3);
+        let peer = app.chats[0].peer.id;
+        app.live(
+            crate::Live::ReadOutbox { peer, max_id: 3 },
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(ticks(render(&mut app, 96, 30)), 4);
+        app.chats[0].last = app.posts.as_ref().unwrap().get(1).cloned();
+        assert!(render(&mut app, 96, 30).contains("✓✓ Вы  Да, буду"));
+        // Groups and saved messages have no read receipts.
+        app.chats[0].info.saved = true;
+        assert_eq!(ticks(render(&mut app, 96, 30)), 0);
+        app.chats[0].info.saved = false;
+        app.folders[0].row = 1;
+        assert_eq!(app.index(), Some(1));
+        // Only the private chat's preview in the list keeps its mark.
+        assert_eq!(ticks(render(&mut app, 96, 30)), 2);
+    }
+
+    #[test]
+    fn private_typing_cancel_and_expiry() {
+        use crate::{Live, TYPING};
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        let peer = app.chats[0].peer.id;
+        let typing = |active| Live::Typing { peer, active };
+        app.live(typing(true), now);
+        let screen = render(&mut app, 96, 30);
+        assert_eq!(screen.matches("печатает…").count(), 2);
+        app.live(typing(false), now);
+        assert!(!render(&mut app, 96, 30).contains("печатает"));
+        app.live(typing(true), now);
+        app.live(incoming(&app, 0, 8), now);
+        assert!(app.typing.is_empty());
+        app.live(typing(true), now);
+        assert!(!app.expire_typing(now + TYPING / 2));
+        assert!(app.expire_typing(now + TYPING));
+        assert!(!render(&mut app, 96, 30).contains("печатает"));
+    }
+
+    #[test]
+    fn reload_keeps_open_chat_writer_and_search_hit() {
+        let mut app = fixture();
+        // Writing in "Непрочитанные" to the only unread chat.
+        app.folder = app.folders.iter().position(|f| f.id == -1).unwrap();
+        assert_eq!(app.index(), Some(1));
+        app.focus = Focus::Write;
+        app.chats[1].draft.insert("ответ");
+        // The snapshot says the chat was read elsewhere, so it leaves the folder.
+        let mut chats = fixture().chats;
+        chats[1].read_until = 20;
+        chats[1].unread = 0;
+        chats.reverse();
+        app.set_chats(chats);
+        let i = app.index().unwrap();
+        assert_eq!(app.folder, 0);
+        assert_eq!(app.chats[i].title, "Скалолазание");
+        assert_eq!(app.chats[i].draft.text, "ответ");
+        assert!(app.focus == Focus::Write);
+        // A snapshot without the open chat keeps it rather than retargeting the writer.
+        let peer = app.chats[i].peer.id;
+        let chats = (fixture().chats.into_iter())
+            .filter(|c| c.peer.id != peer)
+            .collect();
+        app.set_chats(chats);
+        assert_eq!(app.chats.len(), 5);
+        let i = app.index().unwrap();
+        assert_eq!(app.chats[i].peer.id, peer);
+        assert_eq!(app.chats[i].draft.text, "ответ");
+        // An open search keeps its hit although every index moved.
+        app.picker
+            .open(Focus::History, false, &app.chats, &app.folders);
+        app.focus = Focus::Search;
+        app.picker.query.insert("а");
+        app.picker.update(&app.chats, &app.folders);
+        assert!(app.picker.hits.len() > 2);
+        app.picker.selected = 1;
+        let title = app.chats[app.picker.current().unwrap().index].title.clone();
+        let mut chats = fixture().chats;
+        chats.rotate_left(2);
+        app.set_chats(chats);
+        // Not the fallback first hit: the second one was found again by its peer.
+        assert_ne!(app.picker.selected, 0);
+        let hit = app.picker.current().unwrap().index;
+        assert_eq!(app.chats[hit].title, title);
+        assert_eq!(app.picker.query.text, "а");
+    }
+
+    #[test]
+    fn older_snapshot_keeps_live_updates() {
+        use crate::Live;
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        // Bumped before the reload started: the snapshot already has this order.
+        app.live(incoming(&app, 3, 2), now);
+        // Known to the reload and deleted before its snapshot.
+        app.live(incoming(&app, 0, 3), now);
+        app.since = app.bumps;
+        app.live(incoming(&app, 2, 5), now);
+        let peer = app.chats[0].peer.id;
+        app.live(Live::ReadOutbox { peer, max_id: 4 }, now);
+        let peer = app.chats[1].peer.id;
+        app.live(
+            Live::ReadInbox {
+                peer,
+                max_id: 9,
+                unread: 3,
+            },
+            now,
+        );
+        let mut chats = fixture().chats;
+        chats[3].top = 2;
+        assert!(!app.stale);
+        app.set_chats(chats);
+        // Дима's live message is newer than the snapshot, so another reload follows.
+        assert!(app.stale);
+        let chat = |title| app.chats.iter().find(|c| c.title == title).unwrap();
+        let anna = chat("Анна Зорина");
+        assert_eq!((anna.unread, anna.top), (0, 1));
+        assert_eq!(anna.last.as_ref().unwrap().text, "Тогда до встречи!");
+        let dima = chat("Дима");
+        assert_eq!((dima.unread, dima.top), (1, 5));
+        assert_eq!(dima.last.as_ref().unwrap().id, 5);
+        assert!(dima.bumped > app.since);
+        assert_eq!(chat("Книжный клуб").bumped, 0);
+        assert_eq!(chat("Анна Зорина").read_out, 4);
+        let club = chat("Скалолазание");
+        assert_eq!((club.unread, club.read_until), (3, 9));
+        assert_eq!(app.chats[app.folders[0].rows[0]].title, "Дима");
+        // A later live copy of a message the reload kept is not counted again.
+        assert!(!app.live(incoming(&app, 2, 5), now) && app.chats[2].unread == 1);
+    }
+
+    #[test]
+    fn local_messages_count_once_against_live_copies() {
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        assert_eq!(app.index(), Some(0));
+        // The history poll sees a new message before the live stream does.
+        let new = Post {
+            id: 4,
+            ..post("Анна", "Опередил")
+        };
+        app.apply_history(crate::Batch {
+            posts: vec![new.clone(), post("Анна", "Один")],
+            more: false,
+            emoji: Default::default(),
+        });
+        assert_eq!((app.chats[0].unread, app.bumps), (1, 1));
+        assert!(app.dirty);
+        app.live(incoming(&app, 0, 4), now);
+        assert_eq!((app.chats[0].unread, app.bumps), (1, 1));
+        // A local send lifts the chat once; its live echo changes nothing.
+        let sent = Post {
+            id: 6,
+            ..post("Вы", "Отправлено")
+        };
+        assert!(app.arrived(3, sent.clone()));
+        app.update_folders();
+        assert_eq!(app.folders[0].rows[0], 3);
+        let peer = app.chats[3].peer.id;
+        let echo = crate::Live::Message {
+            peer,
+            post: Box::new(sent),
+            edited: false,
+        };
+        app.live(echo, now);
+        assert_eq!((app.chats[3].unread, app.bumps), (0, 2));
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn stream_recovery_clears_status() {
+        use crate::Live;
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        app.live(Live::Lost("сеть".into()), now);
+        assert!(app.lost && app.status.starts_with(crate::LOST));
+        app.live(Live::Lost("снова".into()), now);
+        assert!(app.status.ends_with("сеть"));
+        app.live(Live::Back, now);
+        assert!(!app.lost && app.status.is_empty() && app.stale);
+        assert!(!render(&mut app, 96, 30).contains(crate::LOST));
+        // Another message stays on screen after a recovery.
+        app.live(Live::Lost("сеть".into()), now);
+        app.status = "Отправка…".into();
+        app.live(Live::Deleted(None), now);
+        assert!(!app.lost && app.status == "Отправка…");
     }
 
     #[test]

@@ -13,22 +13,28 @@ use grammers_client::{
     media::Media,
     message::Message,
     peer::{Dialog, Peer},
+    sender::UpdatesConfiguration,
     tl,
+    update::Update,
 };
 use grammers_session::{
     storages::SqliteSession,
-    types::{PeerKind, PeerRef},
+    types::{PeerId, PeerKind, PeerRef},
+    updates::UpdatesLike,
 };
 use ratatui::DefaultTerminal;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
-use tokio::time::{Instant, timeout};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -37,7 +43,7 @@ fn data_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var("HOME")?).join(".local/share/tgtui"))
 }
 
-async fn login() -> Result<Client> {
+async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
     let id: i32 = env::var("TG_ID")
         .map_err(|_| "Задайте TG_ID из my.telegram.org/apps")?
         .parse()?;
@@ -48,7 +54,11 @@ async fn login() -> Result<Client> {
         .create(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     let session = Arc::new(SqliteSession::open(dir.join("telegram.session")).await?);
-    let SenderPool { runner, handle, .. } = SenderPool::new(session, id);
+    let SenderPool {
+        runner,
+        handle,
+        updates,
+    } = SenderPool::new(session, id);
     let client = Client::new(handle);
     tokio::spawn(runner.run());
     if !client.is_authorized().await? {
@@ -69,7 +79,7 @@ async fn login() -> Result<Client> {
             }
         }
     }
-    Ok(client)
+    Ok((client, updates))
 }
 
 /// Drops terminal control characters but keeps line breaks.
@@ -245,19 +255,33 @@ struct Chat {
     title: String,
     unread: i32,
     read_until: i32,
+    /// Last outgoing message the peer has read.
+    read_out: i32,
+    /// Live order since the last full refresh, 0 keeps the server order.
+    bumped: u64,
+    /// Newest message id counted for this chat, so a second copy of it is not counted again.
+    top: i32,
     last: Option<Post>,
     draft: Draft,
 }
 impl Chat {
     fn from_dialog(d: Dialog) -> Option<Self> {
         let title = name(d.peer());
-        let (unread, read_until) = match &d.raw {
-            tl::enums::Dialog::Dialog(d) => (d.unread_count, d.read_inbox_max_id),
-            _ => (0, 0),
+        let info = folders::Info::new(d.peer(), &d.raw)?;
+        let peer = d.peer_ref();
+        let last = d.last_message.map(Post::from);
+        let (unread, read_until, read_out, top) = match &d.raw {
+            tl::enums::Dialog::Dialog(d) => (
+                d.unread_count,
+                d.read_inbox_max_id,
+                d.read_outbox_max_id,
+                d.top_message,
+            ),
+            _ => (0, 0, 0, last.as_ref().map_or(0, |p| p.id)),
         };
         Some(Self {
-            info: folders::Info::new(d.peer(), &d.raw)?,
-            peer: d.peer_ref(),
+            info,
+            peer,
             title: if title.trim().is_empty() {
                 "Без имени".into()
             } else {
@@ -265,9 +289,32 @@ impl Chat {
             },
             unread,
             read_until,
-            last: d.last_message.map(Post::from),
+            read_out,
+            bumped: 0,
+            top,
+            last,
             draft: Draft::default(),
         })
+    }
+    /// Keeps what live sync learned after the dialog snapshot `self` was taken. Returns true
+    /// when a live message is newer than the snapshot, which then may have missed other changes.
+    fn keep_live(&mut self, old: Chat, since: u64) -> bool {
+        self.draft = old.draft;
+        self.read_out = self.read_out.max(old.read_out);
+        if old.bumped > since {
+            self.bumped = old.bumped
+        }
+        // A top the snapshot already knew may have been deleted since, so the snapshot wins.
+        let ahead = old.top > self.top && old.bumped > since;
+        if ahead {
+            self.top = old.top;
+            self.last = old.last;
+        }
+        if old.read_until > self.read_until || ahead && old.read_until == self.read_until {
+            self.read_until = old.read_until;
+            self.unread = old.unread;
+        }
+        ahead
     }
 }
 
@@ -310,6 +357,134 @@ impl Receipt {
         }
         Ok(self)
     }
+}
+
+/// Telegram drops a typing status that is not repeated within about six seconds.
+const TYPING: Duration = Duration::from_secs(6);
+/// Coalesces bursts of live events into one list rebuild and one history request.
+const THROTTLE: Duration = Duration::from_millis(250);
+/// Status shown while the live stream is down.
+const LOST: &str = "Нет живых обновлений";
+
+/// Live Telegram event, converted off the UI task.
+enum Live {
+    Message {
+        peer: PeerId,
+        post: Box<Post>,
+        edited: bool,
+    },
+    /// Only channel deletions name their chat.
+    Deleted(Option<PeerId>),
+    ReadInbox {
+        peer: PeerId,
+        max_id: i32,
+        unread: i32,
+    },
+    ReadOutbox {
+        peer: PeerId,
+        max_id: i32,
+    },
+    Typing {
+        peer: PeerId,
+        active: bool,
+    },
+    Lost(String),
+    /// The first update after `Lost`.
+    Back,
+}
+
+impl Live {
+    fn message(m: Message, edited: bool) -> Self {
+        Self::Message {
+            peer: m.peer_id(),
+            post: Box::new(m.into()),
+            edited,
+        }
+    }
+    fn from_update(update: Update) -> Option<Self> {
+        use tl::enums::{SendMessageAction as Action, Update as Raw};
+        Some(match update {
+            Update::NewMessage(m) => Self::message(m.into_inner(), false),
+            Update::MessageEdited(m) => Self::message(m.into_inner(), true),
+            Update::MessageDeleted(d) => Self::Deleted(d.channel_id().and_then(PeerId::channel)),
+            Update::Raw(raw) => match raw.raw {
+                Raw::ReadHistoryInbox(u) if u.top_msg_id.is_none() => Self::ReadInbox {
+                    peer: u.peer.into(),
+                    max_id: u.max_id,
+                    unread: u.still_unread_count,
+                },
+                Raw::ReadChannelInbox(u) => Self::ReadInbox {
+                    peer: PeerId::channel(u.channel_id)?,
+                    max_id: u.max_id,
+                    unread: u.still_unread_count,
+                },
+                Raw::ReadHistoryOutbox(u) => Self::ReadOutbox {
+                    peer: u.peer.into(),
+                    max_id: u.max_id,
+                },
+                Raw::UserTyping(u) if u.top_msg_id.is_none() => Self::Typing {
+                    peer: PeerId::user(u.user_id)?,
+                    active: match u.action {
+                        Action::SendMessageTypingAction => true,
+                        Action::SendMessageCancelAction => false,
+                        _ => return None,
+                    },
+                },
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
+fn listen(client: Client, updates: mpsc::Receiver<UpdatesLike>) -> mpsc::UnboundedReceiver<Live> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let config = UpdatesConfiguration { catch_up: false };
+        let mut stream = match client.stream_updates(updates, config).await {
+            Ok(stream) => stream,
+            Err(e) => return drop(tx.send(Live::Lost(e.to_string()))),
+        };
+        let mut lost = false;
+        loop {
+            match stream.next().await {
+                Ok(update) => {
+                    // Any update proves the stream works again, even one the client ignores.
+                    if std::mem::take(&mut lost) && tx.send(Live::Back).is_err() {
+                        break;
+                    }
+                    if let Some(event) = Live::from_update(update)
+                        && tx.send(event).is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    lost = true;
+                    if tx.send(Live::Lost(e.to_string())).is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await
+                }
+            }
+        }
+    });
+    rx
+}
+
+async fn rest_of_dialogs(
+    mut iter: grammers_client::client::DialogIter,
+    mut seen: HashSet<PeerId>,
+) -> Result<Vec<Chat>> {
+    let mut more = Vec::new();
+    while let Some(d) = iter.next().await? {
+        if let Some(chat) = Chat::from_dialog(d)
+            && seen.insert(chat.peer.id)
+        {
+            more.push(chat)
+        }
+    }
+    Ok(more)
 }
 
 const PAGE: usize = 50;
@@ -440,6 +615,20 @@ struct App {
     more: Option<tokio::task::JoinHandle<Result<Vec<Chat>>>>,
     /// The `more` job holds a full refresh that replaces `chats` instead of extending it.
     replace: bool,
+    /// The refresh was started by live sync and must not reopen the current chat.
+    silent: bool,
+    /// A live event named a chat missing from the list.
+    stale: bool,
+    /// The live stream failed and has not delivered an update since.
+    lost: bool,
+    /// `bumps` when the running full refresh started; later bumps outlive its snapshot.
+    since: u64,
+    /// Live events changed unread counts or order since the last folder rebuild.
+    dirty: bool,
+    bumps: u64,
+    lookup: HashMap<PeerId, usize>,
+    /// Private chats with a typing peer and the moment the status expires.
+    typing: HashMap<PeerId, Instant>,
     first: usize,
     picker: picker::Picker,
     focus: Focus,
@@ -461,6 +650,113 @@ impl App {
     fn index(&self) -> Option<usize> {
         let folder = self.folders.get(self.folder)?;
         folder.rows.get(folder.row).copied()
+    }
+    fn find(&mut self, peer: PeerId) -> Option<usize> {
+        if let Some(&i) = self.lookup.get(&peer)
+            && self.chats.get(i).is_some_and(|c| c.peer.id == peer)
+        {
+            return Some(i);
+        }
+        let i = self.chats.iter().position(|c| c.peer.id == peer)?;
+        self.lookup.insert(peer, i);
+        Some(i)
+    }
+    /// Applies one live event. Returns true when the open chat needs fresh history.
+    fn live(&mut self, event: Live, now: Instant) -> bool {
+        let open = self.index().map(|i| self.chats[i].peer.id);
+        if !matches!(event, Live::Lost(_)) && std::mem::take(&mut self.lost) {
+            if self.status.starts_with(LOST) {
+                self.status.clear()
+            }
+            // Events missed during the outage arrive with the next list reload.
+            self.stale = true;
+        }
+        match event {
+            Live::Message {
+                peer,
+                post,
+                edited,
+            } => {
+                let Some(i) = self.find(peer) else {
+                    self.stale |= !edited;
+                    return false;
+                };
+                if !edited {
+                    self.arrived(i, *post);
+                } else if let Some(last) = &mut self.chats[i].last
+                    && last.id == post.id
+                {
+                    *last = *post
+                }
+                open == Some(peer)
+            }
+            Live::Deleted(peer) => peer.is_none() || peer == open,
+            Live::ReadInbox {
+                peer,
+                max_id,
+                unread,
+            } => {
+                if let Some(i) = self.find(peer)
+                    && max_id >= self.chats[i].read_until
+                {
+                    let chat = &mut self.chats[i];
+                    let was = chat.unread();
+                    chat.read_until = max_id;
+                    chat.unread = unread;
+                    self.dirty |= was != chat.unread();
+                }
+                false
+            }
+            Live::ReadOutbox { peer, max_id } => {
+                if let Some(i) = self.find(peer) {
+                    let chat = &mut self.chats[i];
+                    chat.read_out = chat.read_out.max(max_id)
+                }
+                false
+            }
+            Live::Typing { peer, active: true } => {
+                self.typing.insert(peer, now + TYPING);
+                false
+            }
+            Live::Typing { peer, .. } => {
+                self.typing.remove(&peer);
+                false
+            }
+            Live::Lost(e) => {
+                if !self.lost {
+                    self.status = format!("{LOST} · {e}");
+                }
+                self.lost = true;
+                false
+            }
+            Live::Back => false,
+        }
+    }
+    /// Counts and lifts a message newer than any seen in chat `i`, whichever source saw it
+    /// first. Returns false for a copy of a message already counted.
+    fn arrived(&mut self, i: usize, post: Post) -> bool {
+        let chat = &mut self.chats[i];
+        if post.id <= chat.top {
+            return false;
+        }
+        if !post.out {
+            self.typing.remove(&chat.peer.id);
+            if post.id > chat.read_until {
+                chat.unread += 1
+            }
+        }
+        chat.top = post.id;
+        chat.last = Some(post);
+        self.bumps += 1;
+        chat.bumped = self.bumps;
+        self.dirty = true;
+        true
+    }
+    /// Drops expired typing statuses. Returns true when the screen changed.
+    fn expire_typing(&mut self, now: Instant) -> bool {
+        let len = self.typing.len();
+        self.typing.retain(|_, until| *until > now);
+        len != self.typing.len()
     }
     fn chat_position(&self) -> Option<(grammers_session::types::PeerId, i32, i32)> {
         let chat = &self.chats[self.index()?];
@@ -511,12 +807,16 @@ impl App {
 
     fn apply_history(&mut self, mut batch: Batch) {
         let Some(i) = self.index() else { return };
-        let chat = &mut self.chats[i];
-        if !batch.more
-            && let Some(post) = batch.posts.first()
-        {
-            chat.last = Some(post.clone());
+        if !batch.more {
+            // The poll may see new messages before their live copies do.
+            for post in batch.posts.iter().rev() {
+                self.arrived(i, post.clone());
+            }
+            if let Some(post) = batch.posts.first() {
+                self.chats[i].last = Some(post.clone());
+            }
         }
+        let chat = &mut self.chats[i];
         if self.load == Load::Open {
             self.unread_id = None;
             if chat.unread > 0
@@ -549,10 +849,11 @@ impl App {
         self.bottom = 0;
         self.scroll = 0;
     }
-    fn rebuild_folders(&mut self, previous: Option<&[Chat]>) {
+    /// `previous` names the peers at the old chat indexes when `chats` was replaced.
+    fn rebuild_folders(&mut self, previous: Option<&[PeerId]>) {
         let active = self.folders.get(self.folder).map_or(0, |f| f.id);
         let mut folders = folders::build(&self.chats, &self.filters);
-        let old_chats = previous.unwrap_or(&self.chats);
+        let old_peer = |index: usize| previous.map_or(self.chats[index].peer.id, |p| p[index]);
         for folder in &mut folders {
             if let Some(old) = self.folders.iter().find(|f| f.id == folder.id)
                 && let Some(&index) = old.rows.get(old.row)
@@ -560,61 +861,84 @@ impl App {
                 folder.row = folder
                     .rows
                     .iter()
-                    .position(|&i| self.chats[i].peer.id == old_chats[index].peer.id)
+                    .position(|&i| self.chats[i].peer.id == old_peer(index))
                     .unwrap_or(0);
             }
         }
         self.folder = folders.iter().position(|f| f.id == active).unwrap_or(0);
         self.folders = folders;
+        self.dirty = false;
+    }
+    /// The search hit as a peer or folder id, which survive a rebuild of the lists.
+    fn picked(&self) -> (Option<PeerId>, Option<i32>) {
+        let hit = self
+            .picker
+            .current()
+            .filter(|_| self.focus == Focus::Search);
+        if self.picker.folders {
+            (None, hit.map(|h| self.folders[h.index].id))
+        } else {
+            (hit.map(|h| self.chats[h.index].peer.id), None)
+        }
+    }
+    fn refresh_picker(&mut self, (peer, folder): (Option<PeerId>, Option<i32>)) {
+        if self.focus != Focus::Search {
+            return;
+        }
+        self.picker.update(&self.chats, &self.folders);
+        self.picker.selected = (self.picker.hits.iter())
+            .position(|hit| {
+                if self.picker.folders {
+                    Some(self.folders[hit.index].id) == folder
+                } else {
+                    Some(self.chats[hit.index].peer.id) == peer
+                }
+            })
+            .unwrap_or(0);
     }
     fn set_chats(&mut self, chats: Vec<Chat>) {
+        let open = self.index().map(|i| self.chats[i].peer.id);
+        let picked = self.picked();
         let previous = std::mem::replace(&mut self.chats, chats);
-        self.rebuild_folders(Some(&previous));
-        let mut drafts: HashMap<_, _> = previous
-            .into_iter()
-            .filter(|c| !c.draft.text.is_empty())
-            .map(|c| (c.peer.id, c.draft))
-            .collect();
+        let old_peers: Vec<_> = previous.iter().map(|c| c.peer.id).collect();
+        let mut old: HashMap<_, _> = previous.into_iter().map(|c| (c.peer.id, c)).collect();
         for chat in &mut self.chats {
-            if let Some(draft) = drafts.remove(&chat.peer.id) {
-                chat.draft = draft
+            if let Some(old) = old.remove(&chat.peer.id) {
+                // Another reload, throttled by the resync timer, catches what this one missed.
+                self.stale |= chat.keep_live(old, self.since)
             }
         }
+        // The open chat keeps its history and draft even when the new list lacks it.
+        if let Some(chat) = open.and_then(|peer| old.remove(&peer)) {
+            self.chats.push(chat)
+        }
+        self.lookup = (self.chats.iter().enumerate())
+            .map(|(i, c)| (c.peer.id, i))
+            .collect();
+        self.rebuild_folders(Some(&old_peers));
+        if let Some(i) = open.and_then(|peer| self.lookup.get(&peer).copied())
+            && self.index() != Some(i)
+        {
+            self.show_in_all(i);
+        }
+        self.refresh_picker(picked);
     }
     fn update_folders(&mut self) {
         let current = self.index();
-        let selected_folder = if self.focus == Focus::Search && self.picker.folders {
-            self.picker.current().map(|hit| self.folders[hit.index].id)
-        } else {
-            None
-        };
+        let picked = self.picked();
         self.rebuild_folders(None);
         // A read filter may drop the open chat. Keep its history and draft paired with it.
         if let Some(i) = current
             && self.index() != current
         {
-            self.folder = 0;
-            self.folders[0].row = i;
-            self.first = 0;
+            self.show_in_all(i);
         }
-        if self.focus == Focus::Search {
-            let old = self.picker.current().map(|hit| hit.index);
-            self.picker.update(&self.chats, &self.folders);
-            self.picker.selected = self
-                .picker
-                .hits
-                .iter()
-                .position(|hit| match selected_folder {
-                    Some(id) => self.folders[hit.index].id == id,
-                    None => Some(hit.index) == old,
-                })
-                .unwrap_or(0);
-        }
+        self.refresh_picker(picked);
     }
     async fn dialogs(&mut self, client: &Client) -> Result<()> {
         let mut iter = client.iter_dialogs();
         let mut chats = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let initial = self.folders.is_empty();
         // A refresh keeps the current list on screen and loads every dialog in the background.
         while initial && let Some(d) = iter.next().await? {
@@ -642,18 +966,10 @@ impl App {
             job.abort()
         }
         self.replace = !initial;
+        self.silent = false;
+        self.since = self.bumps;
         if !initial || chats.len() == 100 {
-            self.more = Some(tokio::spawn(async move {
-                let mut more = Vec::new();
-                while let Some(d) = iter.next().await? {
-                    if let Some(chat) = Chat::from_dialog(d)
-                        && seen.insert(chat.peer.id)
-                    {
-                        more.push(chat)
-                    }
-                }
-                Ok(more)
-            }));
+            self.more = Some(tokio::spawn(rest_of_dialogs(iter, seen)));
         }
         if initial {
             self.set_chats(chats)
@@ -661,6 +977,30 @@ impl App {
             self.update_folders()
         }
         Ok(())
+    }
+    /// Opens chat `i` in "Все чаты", where live sync may have moved it.
+    fn show_in_all(&mut self, i: usize) {
+        self.folder = 0;
+        self.first = 0;
+        self.folders[0].row = self.folders[0]
+            .rows
+            .iter()
+            .position(|&j| j == i)
+            .unwrap_or(0);
+    }
+    /// Reloads every dialog in the background after live sync lost track of the list.
+    fn resync(&mut self, client: &Client) {
+        if let Some(job) = self.more.take() {
+            job.abort()
+        }
+        self.replace = true;
+        self.silent = true;
+        self.stale = false;
+        self.since = self.bumps;
+        self.more = Some(tokio::spawn(rest_of_dialogs(
+            client.iter_dialogs(),
+            HashSet::new(),
+        )));
     }
     fn switch_folder(&mut self, index: usize) {
         self.folder = index;
@@ -765,7 +1105,8 @@ impl App {
                         let sent = client
                             .send_message(chat.peer, chat.draft.text.clone())
                             .await?;
-                        chat.last = Some(sent.clone().into());
+                        chat.draft = Draft::default();
+                        self.arrived(index.unwrap(), sent.clone().into());
                         if matches!(self.load, Load::After(_)) {
                             self.posts = None
                         }
@@ -775,7 +1116,6 @@ impl App {
                         posts.truncate(PAGE);
                         self.selected = 0;
                         self.scroll = 0;
-                        chat.draft = Draft::default();
                         self.focus = Focus::History;
                     }
                     _ => chat.draft.key(key),
@@ -793,8 +1133,7 @@ impl App {
                         {
                             self.folders[self.folder].row = pos;
                         } else {
-                            self.switch_folder(0);
-                            self.folders[0].row = i;
+                            self.show_in_all(i);
                         }
                         self.focus = Focus::History;
                     }
@@ -855,9 +1194,18 @@ impl App {
         }
         Ok(())
     }
-    async fn run(&mut self, terminal: &mut DefaultTerminal, client: Client) -> Result<()> {
+    async fn run(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        client: Client,
+        mut live: mpsc::UnboundedReceiver<Live>,
+    ) -> Result<()> {
         let mut task: Option<tokio::task::JoinHandle<Result<Batch>>> = None;
         let mut next = Instant::now();
+        // An event for the open chat arrived while its history was loading.
+        let mut again = false;
+        let mut flush: Option<Instant> = None;
+        let mut resync = Instant::now();
         let mut native = false;
         let mut reading: Option<tokio::task::JoinHandle<Result<Receipt>>> = None;
         let mut retry = Instant::now();
@@ -881,6 +1229,39 @@ impl App {
                 }));
             }
             while !event::poll(Duration::from_millis(50))? {
+                let now = Instant::now();
+                let mut touched = false;
+                while let Ok(event) = live.try_recv() {
+                    touched |= self.live(event, now);
+                    flush.get_or_insert(now + THROTTLE);
+                }
+                // Sends and history polls move chats too.
+                if self.dirty {
+                    flush.get_or_insert(now + THROTTLE);
+                }
+                if touched {
+                    if task.is_some() {
+                        again = true
+                    } else {
+                        next = next.min(now + THROTTLE)
+                    }
+                }
+                if flush.is_some_and(|at| now >= at) {
+                    flush = None;
+                    if std::mem::take(&mut self.dirty) {
+                        self.update_folders()
+                    }
+                    continue 'draw;
+                }
+                if self.expire_typing(now) {
+                    continue 'draw;
+                }
+                // Without live updates the list falls back to a slow background reload.
+                if (self.stale || self.lost) && self.more.is_none() && now >= resync {
+                    resync = now + Duration::from_secs(30);
+                    self.resync(&client);
+                    continue 'draw;
+                }
                 if reading.as_ref().is_some_and(|job| job.is_finished()) {
                     match reading.take().unwrap().await? {
                         Ok(receipt) => self.confirm_read(receipt),
@@ -893,11 +1274,13 @@ impl App {
                 }
                 if self.more.as_ref().is_some_and(|job| job.is_finished()) {
                     let replace = std::mem::take(&mut self.replace);
+                    let silent = std::mem::take(&mut self.silent);
                     match self.more.take().unwrap().await? {
                         Ok(chats) if replace => {
                             let old = self.chat_position();
                             self.set_chats(chats);
-                            if old != self.chat_position() {
+                            let new = self.chat_position();
+                            if old.map(|p| p.0) != new.map(|p| p.0) || !silent && old != new {
                                 if let Some(job) = task.take() {
                                     job.abort()
                                 }
@@ -909,7 +1292,10 @@ impl App {
                             self.chats.extend(more);
                             self.update_folders();
                         }
-                        Err(e) => self.status = format!("Не все чаты загружены · {e}"),
+                        Err(e) => {
+                            self.stale |= silent;
+                            self.status = format!("Не все чаты загружены · {e}")
+                        }
                         _ => {}
                     }
                     continue 'draw;
@@ -931,7 +1317,9 @@ impl App {
                             Err(e) => self.status = e.to_string(),
                         }
                     }
-                    next = if self.focus == Focus::Search
+                    next = if std::mem::take(&mut again) {
+                        Instant::now() + THROTTLE
+                    } else if self.focus == Focus::Search
                         || matches!(self.load, Load::After(_)) && self.status.is_empty()
                     {
                         Instant::now()
@@ -1075,7 +1463,7 @@ impl App {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let client = login().await?;
+    let (client, updates) = login().await?;
     // Fetched once so saved summaries open offline.
     let summaries = data_dir()?
         .join("summaries")
@@ -1085,12 +1473,14 @@ async fn main() -> Result<()> {
         ..App::default()
     };
     app.dialogs(&client).await?;
+    // Started after the first dialogs so the session knows the peers needed to fill gaps.
+    let live = listen(client.clone(), updates);
     let mut terminal = ratatui::try_init()?;
     if let Err(error) = execute!(io::stdout(), event::EnableBracketedPaste) {
         ratatui::restore();
         return Err(error.into());
     }
-    let result = app.run(&mut terminal, client).await;
+    let result = app.run(&mut terminal, client, live).await;
     if app.image.is_some() && photo::kitty_size().is_some() {
         let _ = photo::clear_kitty();
     }

@@ -88,6 +88,10 @@ impl Chat {
     pub fn unread(&self) -> bool {
         self.unread > 0 || self.info.marked
     }
+    /// One-to-one chat where Telegram reports read receipts and typing.
+    pub fn private(&self) -> bool {
+        matches!(self.info.kind, Kind::Contact | Kind::Private | Kind::Bot) && !self.info.saved
+    }
 }
 
 pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
@@ -102,7 +106,14 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
             unread,
         });
     };
-    add(0, "Все чаты", (0..chats.len()).collect());
+    // Pinned chats stay on top, chats with live messages follow, the rest keep the server order.
+    let mut order: Vec<usize> = (0..chats.len()).collect();
+    order.sort_by_key(|&i| {
+        let chat = &chats[i];
+        let top = chat.info.pinned && !chat.info.archived;
+        std::cmp::Reverse(if top { u64::MAX } else { chat.bumped })
+    });
+    add(0, "Все чаты", order.clone());
     let saved = chats.iter().find(|c| c.info.saved).map(|c| c.peer.id);
     for filter in filters {
         let (id, TextWithEntities::Entities(title), pins, include, exclude) = match filter {
@@ -123,15 +134,15 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
             .chain(pinned.iter().copied())
             .collect();
         let excluded: std::collections::HashSet<_> = peers(exclude, saved).collect();
-        let mut rows: Vec<_> = chats
+        let mut rows: Vec<_> = order
             .iter()
-            .enumerate()
-            .filter(|(_, c)| {
+            .copied()
+            .filter(|&i| {
+                let c = &chats[i];
                 !excluded.contains(&c.peer.id)
                     && (included.contains(&c.peer.id)
                         || matches!(filter,DialogFilter::Filter(f) if matches_filter(c,f)))
             })
-            .map(|(i, _)| i)
             .collect();
         rows.sort_by_key(|&i| {
             pinned
@@ -154,11 +165,10 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
         ("Архив", |c| c.info.archived),
     ];
     for (n, (title, predicate)) in groups.into_iter().enumerate() {
-        let rows: Vec<_> = chats
+        let rows: Vec<_> = order
             .iter()
-            .enumerate()
-            .filter(|(_, c)| predicate(c))
-            .map(|(i, _)| i)
+            .copied()
+            .filter(|&i| predicate(&chats[i]))
             .collect();
         if !rows.is_empty() {
             add(-1 - n as i32, title, rows)
