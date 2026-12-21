@@ -1,3 +1,4 @@
+mod clipboard;
 mod folders;
 mod photo;
 mod picker;
@@ -249,6 +250,8 @@ struct Post {
     out: bool,
     date: jiff::Timestamp,
     text: String,
+    /// Original text or caption for copying, without media labels.
+    source: String,
     photo: Option<Media>,
     preview: Option<image::DynamicImage>,
 }
@@ -284,6 +287,7 @@ impl From<Message> for Post {
             out: m.outgoing(),
             date: m.date(),
             text,
+            source: m.text().to_owned(),
             preview: media
                 .as_ref()
                 .filter(|m| photo::supported(m))
@@ -1340,6 +1344,7 @@ impl App {
             K::Char('к') => K::Char('r'),
             K::Char('К') => K::Char('R'),
             K::Char('у') => K::Char('e'),
+            K::Char('н') => K::Char('y'),
             K::Char('й') => K::Char('q'),
             _ => key,
         }
@@ -1505,6 +1510,18 @@ impl App {
                         msg: post.id,
                         choice: choice.unwrap_or(0),
                     });
+                }
+                K::Char('y')
+                    if let Some(post) = self.posts.as_ref().and_then(|p| p.get(self.selected)) =>
+                {
+                    self.status = if post.source.trim().is_empty() {
+                        "Нет текста для копирования".into()
+                    } else {
+                        match clipboard::copy(&post.source) {
+                            Ok(()) => "Текст скопирован".into(),
+                            Err(e) => format!("Ошибка копирования · {e}"),
+                        }
+                    }
                 }
                 K::Char('r') | K::F(5) => self.jump(Load::Latest),
                 K::End if self.load != Load::Latest => self.jump(Load::Latest),

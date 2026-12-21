@@ -198,13 +198,13 @@ impl App {
                         .and_then(|p| p.get(self.selected))
                         .is_some_and(|p| p.photo.is_some()) =>
                 {
-                    "Enter фото   i ввод   R ответить   e реакция   s сводка   j/k история   h чаты   u непрочитанные"
+                    "Enter фото   i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   u непрочитанные"
                 }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
-                    "u непрочитанные   R ответить   e реакция   s сводка   G вниз   j/k история   i ввод   h чаты"
+                    "u непрочитанные   R ответить   e реакция   y копия   s сводка   G вниз   j/k история   i ввод   h чаты"
                 }
                 Focus::History => {
-                    "i ввод   R ответить   e реакция   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
+                    "i ввод   R ответить   e реакция   y копия   s сводка   j/k история   h чаты   f папки   / поиск   r обновить"
                 }
                 Focus::Write if self.markdown => {
                     "↑↓ PgUp/PgDn прокрутка   F3/Esc править   Ctrl+E свернуть"
@@ -936,6 +936,7 @@ mod tests {
             reply: None,
             sender: sender.into(),
             text: text.into(),
+            source: text.into(),
             out: sender == "Вы",
             date: jiff::Timestamp::now(),
             forward: None,
@@ -2305,5 +2306,57 @@ mod tests {
         assert_eq!(draft.text, "Даа!");
         draft.key(K::Delete);
         assert_eq!(draft.text, "Даа");
+    }
+
+    #[tokio::test]
+    async fn copy_selected_message_text() {
+        use crate::{K, React, clipboard::COPIED};
+        let client = test_client();
+        let mut app = fixture();
+        let copied = || COPIED.with(|c| c.take());
+        let source = "**Жирный**\n\n- пункт\n`код`";
+        app.posts.as_mut().unwrap()[..2].clone_from_slice(&[
+            Post {
+                text: format!("▧ Фото  {source}"),
+                source: source.into(),
+                ..post("Анна", "")
+            },
+            Post {
+                text: "Стикер  😀  ".into(),
+                source: " \n".into(),
+                ..post("Анна", "")
+            },
+        ]);
+        assert_eq!(app.normal_key(K::Char('н')), K::Char('y'));
+        app.key(&client, K::Char('y')).await.unwrap();
+        assert_eq!(copied(), [source]);
+        assert!(render(&mut app, 120, 24).contains("Текст скопирован"));
+        app.status.clear();
+        assert!(render(&mut app, 120, 24).contains("y копия"));
+
+        app.selected = 1;
+        app.key(&client, K::Char('y')).await.unwrap();
+        assert_eq!(app.status, "Нет текста для копирования");
+
+        // Input, search and the reaction picker keep their own keys.
+        app.focus = Focus::Write;
+        for c in ['y', 'н'] {
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.chats[0].draft.text, "yн");
+        app.focus = Focus::History;
+        app.key(&client, K::Char('/')).await.unwrap();
+        let key = app.normal_key(K::Char('н'));
+        app.key(&client, key).await.unwrap();
+        assert_eq!(app.picker.query.text, "н");
+        app.key(&client, K::Esc).await.unwrap();
+        app.react = Some(React {
+            peer: app.chats[0].peer,
+            msg: 1,
+            choice: 0,
+        });
+        app.key(&client, K::Char('y')).await.unwrap();
+        assert!(app.react.is_some() && copied().is_empty());
     }
 }
