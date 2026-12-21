@@ -2,9 +2,27 @@
 
 Минимальный Telegram-клиент для терминала на Linux. Для цветных фото нужен терминал с поддержкой True Color и символа `▀`.
 
+## Установка
+
+Нужны актуальный стабильный Rust с `cargo` (например, через [rustup](https://rustup.rs)) и компилятор C (`gcc` или `clang`) для встроенной SQLite. В Omarchy и Arch: `sudo pacman -S --needed rustup base-devel && rustup default stable`. Уже установленный Rust обновляет `rustup update stable`.
+
+```sh
+./install.sh
+```
+
+Скрипт выполняет `cargo install --locked --root <корень> --path .` и кладёт `tgtui` в `<корень>/bin`. Корень берётся из `$CARGO_INSTALL_ROOT`, иначе из `$CARGO_HOME`, иначе это `~/.cargo`. Относительный путь считается от текущего каталога. Корень передаётся явно, поэтому `install.root` из настроек Cargo не действует, для другого места задайте `CARGO_INSTALL_ROOT`. Удаление использует тот же корень. Если каталога нет в `PATH`, скрипт подскажет строку для добавления, но настройки оболочки не меняет. Чтобы поставить свежие локальные изменения, запустите `./install.sh` ещё раз.
+
+```sh
+TG_ID=123456 tgtui
+```
+
+Где взять `TG_ID`, описано в разделе «Запуск».
+
+Удаление: `./install.sh --uninstall`. Сессия и сводки в `~/.local/share/tgtui/` остаются, удалите каталог вручную, если они больше не нужны.
+
 ## Запуск
 
-Получите свои `api_id` и `api_hash` в [Telegram API development tools](https://my.telegram.org/apps). Подставьте числовой `api_id` вместо 123456.
+Без установки клиент запускается из каталога проекта. Получите свои `api_id` и `api_hash` в [Telegram API development tools](https://my.telegram.org/apps). Подставьте числовой `api_id` вместо 123456.
 
 ```sh
 TG_ID=123456 cargo run --locked
