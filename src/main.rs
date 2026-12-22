@@ -314,6 +314,20 @@ impl From<Message> for Post {
     }
 }
 
+enum Attachment {
+    File(PathBuf),
+    Clipboard(Vec<u8>, &'static str),
+}
+
+impl Attachment {
+    fn label(&self) -> &Path {
+        match self {
+            Self::File(path) => path,
+            Self::Clipboard(_, name) => Path::new(name),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Draft {
     text: String,
@@ -321,9 +335,23 @@ struct Draft {
     /// Message id the draft answers and its short preview.
     reply: Option<(i32, String)>,
     /// Local photo sent with the draft. The text becomes its optional caption.
-    photo: Option<PathBuf>,
+    photo: Option<Attachment>,
 }
 impl Draft {
+    fn paste_content(&mut self, content: clipboard::Content) -> Result<()> {
+        match content {
+            clipboard::Content::Text(text) => self.insert(&pasted(&text)),
+            clipboard::Content::Photo(bytes) => {
+                let name = match validate_photo(&bytes)? {
+                    image::ImageFormat::Png => "clipboard.png",
+                    _ => "clipboard.jpg",
+                };
+                self.photo = Some(Attachment::Clipboard(bytes, name));
+            }
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, text: &str) {
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
@@ -555,9 +583,13 @@ const UNREPLY: K = K::Char('\u{18}');
 const EDITOR: K = K::Char('\u{5}');
 /// Ctrl+O opens the photo path prompt in INSERT.
 const ATTACH: K = K::Char('\u{f}');
+const PASTE: K = K::Char('\u{16}');
 /// Telegram limits for an uploaded photo and its caption.
 const PHOTO_BYTES: u64 = 10 * 1000 * 1000;
 const CAPTION: usize = 1024;
+/// A photo upload gets its own wait, the message itself the usual 30 seconds.
+const PHOTO_UPLOAD: Duration = Duration::from_secs(120);
+const SEND_WAIT: Duration = Duration::from_secs(30);
 
 /// Path typed or pasted into the prompt: trimmed, unquoted, `~/` expanded, made absolute.
 fn photo_path(input: &str) -> Option<PathBuf> {
@@ -587,21 +619,30 @@ fn photo_file(path: &Path) -> Result<Vec<u8>> {
         return Err(t().photo_size.into());
     }
     let bytes = fs::read(path).map_err(unreadable)?;
-    let format = image::guess_format(&bytes).ok();
+    validate_photo(&bytes)?;
+    Ok(bytes)
+}
+
+fn validate_photo(bytes: &[u8]) -> Result<image::ImageFormat> {
+    if bytes.len() as u64 > PHOTO_BYTES {
+        return Err(t().photo_size.into());
+    }
+    let format = image::guess_format(bytes).ok();
     if !matches!(
         format,
         Some(image::ImageFormat::Jpeg | image::ImageFormat::Png)
     ) {
         return Err(t().photo_format.into());
     }
-    let reader = image::ImageReader::with_format(io::Cursor::new(&bytes), format.unwrap());
+    let format = format.unwrap();
+    let reader = image::ImageReader::with_format(io::Cursor::new(bytes), format);
     let (w, h) = reader
         .into_dimensions()
         .map_err(|e| format!("{} · {e}", t().photo_format))?;
-    if w + h > 10_000 || w.max(h) > w.min(h) * 20 {
+    if w.saturating_add(h) > 10_000 || w.max(h) > w.min(h) * 20 {
         return Err(t().photo_shape.into());
     }
-    Ok(bytes)
+    Ok(format)
 }
 
 /// F2, or Ctrl+Enter when the terminal reports it, sends the draft in INSERT.
@@ -617,6 +658,7 @@ fn ctrl_key(focus: Focus, code: K) -> K {
         (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
         (Focus::Write, K::Char('e' | 'у')) => EDITOR,
         (Focus::Write, K::Char('o' | 'щ')) => ATTACH,
+        (Focus::Write, K::Char('v' | 'м')) => PASTE,
         (Focus::Write, K::Enter) => SEND,
         // Unbound Ctrl+letter must not type or trigger the plain letter.
         (_, K::Char(_)) => K::Null,
@@ -1573,12 +1615,17 @@ impl App {
         match self.focus {
             Focus::Write if let Some(path) = &mut self.path => match key {
                 K::Esc => self.path = None,
+                PASTE => {
+                    if let clipboard::Content::Text(text) = clipboard::paste()? {
+                        path.insert(&clean(&pasted(&text)))
+                    }
+                }
                 K::Enter => {
                     let photo = photo_path(&path.text);
                     if let Some(photo) = &photo {
                         photo_file(photo)?;
                     }
-                    self.chats[index.unwrap()].draft.photo = photo;
+                    self.chats[index.unwrap()].draft.photo = photo.map(Attachment::File);
                     self.path = None
                 }
                 _ => path.key(key),
@@ -1617,9 +1664,10 @@ impl App {
                     K::Tab if self.editor => {}
                     K::Tab => self.focus = Focus::Chats,
                     UNREPLY => draft.reply = None,
+                    PASTE => draft.paste_content(clipboard::paste()?)?,
                     ATTACH if !self.editor => {
                         let mut path = Draft::default();
-                        if let Some(photo) = &draft.photo {
+                        if let Some(Attachment::File(photo)) = &draft.photo {
                             path.insert(&photo.to_string_lossy())
                         }
                         self.path = Some(path)
@@ -1796,16 +1844,31 @@ impl App {
         let mut message = InputMessage::new()
             .text(draft.text.clone())
             .reply_to(draft.reply.as_ref().map(|r| r.0));
-        if let Some(path) = &draft.photo {
-            let bytes = photo_file(path)?;
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(photo) = &draft.photo {
+            let file;
+            let bytes = match photo {
+                Attachment::File(path) => {
+                    file = photo_file(path)?;
+                    &file
+                }
+                Attachment::Clipboard(bytes, _) => bytes,
+            };
+            let name = photo
+                .label()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
             let size = bytes.len();
-            let uploaded = client
-                .upload_stream(&mut io::Cursor::new(bytes), size, name.unwrap_or_default())
-                .await?;
+            let mut stream = io::Cursor::new(bytes);
+            let upload = client.upload_stream(&mut stream, size, name.unwrap_or_default());
+            // Nothing reaches the chat before the upload ends, so a retry is safe.
+            let uploaded = timeout(PHOTO_UPLOAD, upload)
+                .await
+                .map_err(|_| t().photo_upload_timeout)??;
             message = message.photo(uploaded);
         }
-        let sent = client.send_message(chat.peer, message).await?;
+        let sent = timeout(SEND_WAIT, client.send_message(chat.peer, message))
+            .await
+            .map_err(|_| t().check_history)??;
         chat.draft = Draft::default();
         self.arrived(i, sent.clone().into());
         if matches!(self.load, Load::After(_)) {
@@ -2068,7 +2131,17 @@ impl App {
                     terminal.draw(|f| self.draw(f))?;
                 }
             }
-            match timeout(Duration::from_secs(30), self.key(&client, key)).await {
+            // A photo send bounds its upload and message itself.
+            let photo = sending
+                && self
+                    .index()
+                    .is_some_and(|i| self.chats[i].draft.photo.is_some());
+            let done = if photo {
+                Ok(self.key(&client, key).await)
+            } else {
+                timeout(Duration::from_secs(30), self.key(&client, key)).await
+            };
+            match done {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.status = e.to_string(),
                 Err(_) => {

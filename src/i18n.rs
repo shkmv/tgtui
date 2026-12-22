@@ -135,6 +135,8 @@ pub struct Text {
     pub copy_failed: &'static str,
     #[cfg_attr(test, allow(dead_code))]
     pub no_clipboard_tool: &'static str,
+    pub no_paste_tool: &'static str,
+    pub clipboard_empty: &'static str,
     pub tool_failed: &'static str,
     pub tool_silent: &'static str,
     pub no_unread: &'static str,
@@ -153,6 +155,7 @@ pub struct Text {
     pub sending_reaction: &'static str,
     pub loading_photo: &'static str,
     pub check_history: &'static str,
+    pub photo_upload_timeout: &'static str,
     pub timed_out: &'static str,
     pub forwarding: &'static str,
     pub forward_done: &'static str,
@@ -276,6 +279,8 @@ pub const EN: Text = Text {
     copied: "Text copied",
     copy_failed: "Copy failed",
     no_clipboard_tool: "no wl-copy, xclip, xsel or pbcopy",
+    no_paste_tool: "Paste needs wl-paste (Wayland) or xclip (X11)",
+    clipboard_empty: "No PNG, JPEG or text on the clipboard",
     tool_failed: "failed",
     tool_silent: "did not respond",
     no_unread: "No unread messages",
@@ -294,6 +299,7 @@ pub const EN: Text = Text {
     sending_reaction: "Sending reaction…",
     loading_photo: "Loading photo…",
     check_history: "Check the history before sending again",
+    photo_upload_timeout: "Photo upload timed out, nothing sent",
     timed_out: "Timed out",
     forwarding: "Forwarding…",
     forward_done: "Message forwarded",
@@ -344,8 +350,8 @@ pub const EN: Text = Text {
     hint_history: "i insert   R reply   F forward   e react   y copy   s summary   j/k history   h chats   f folders   / search   r refresh",
     hint_preview: "↑↓ PgUp/PgDn scroll   F3/Esc edit   Ctrl+E collapse",
     hint_editor: "F2 send   F3 preview   Enter newline   ↑↓ lines   Ctrl+X no reply   Ctrl+E/Esc collapse",
-    hint_reply: "F2 reply   Enter newline   Ctrl+X no reply   Ctrl+E editor   Ctrl+O photo   Esc collapse   Tab chats",
-    hint_write: "F2 send   Enter newline   Ctrl+E editor   Ctrl+O photo   Esc collapse   Tab chats",
+    hint_reply: "F2 reply   Ctrl+O photo   Enter newline   Ctrl+X drop   Ctrl+E editor   Esc collapse   Tab chats",
+    hint_write: "F2 send   Enter newline   Ctrl+E editor   Ctrl+O photo   Ctrl+V paste   Esc collapse   Tab chats",
     hint_path: "Enter attach, empty detaches   Esc cancel",
     summary_title: " Personal summary  ",
     risk: "▲ Risk",
@@ -426,6 +432,8 @@ pub const RU: Text = Text {
     copied: "Текст скопирован",
     copy_failed: "Ошибка копирования",
     no_clipboard_tool: "нет wl-copy, xclip, xsel или pbcopy",
+    no_paste_tool: "Для вставки нужен wl-paste (Wayland) или xclip (X11)",
+    clipboard_empty: "В буфере обмена нет PNG, JPEG или текста",
     tool_failed: "не сработал",
     tool_silent: "не ответил",
     no_unread: "Нет непрочитанных сообщений",
@@ -444,6 +452,7 @@ pub const RU: Text = Text {
     sending_reaction: "Отправка реакции…",
     loading_photo: "Загрузка фото…",
     check_history: "Проверьте историю перед повторной отправкой",
+    photo_upload_timeout: "Фото не загрузилось за 2 минуты, ничего не отправлено",
     timed_out: "Время ожидания истекло",
     forwarding: "Пересылка…",
     forward_done: "Сообщение переслано",
@@ -494,8 +503,8 @@ pub const RU: Text = Text {
     hint_history: "i ввод   R ответить   F переслать   e реакция   y копия   s сводка   j/k история   h чаты   f папки   / поиск   r обновить",
     hint_preview: "↑↓ PgUp/PgDn прокрутка   F3/Esc править   Ctrl+E свернуть",
     hint_editor: "F2 отправить   F3 просмотр   Enter строка   ↑↓ строки   Ctrl+X без ответа   Ctrl+E/Esc свернуть",
-    hint_reply: "F2 ответить   Enter строка   Ctrl+X без ответа   Ctrl+E редактор   Ctrl+O фото   Esc свернуть   Tab чаты",
-    hint_write: "F2 отправить   Enter строка   Ctrl+E редактор   Ctrl+O фото   Esc свернуть   Tab чаты",
+    hint_reply: "F2 ответ   Ctrl+O фото   Enter строка   Ctrl+X снять   Ctrl+E редактор   Esc свернуть   Tab чаты",
+    hint_write: "F2 отправить   Enter строка   Ctrl+E редактор   Ctrl+O фото   Ctrl+V вставить   Esc свернуть   Tab чаты",
     hint_path: "Enter прикрепить, пустой снимает   Esc отмена",
     summary_title: " Личная сводка  ",
     risk: "▲ Риск",
@@ -639,6 +648,9 @@ mod tests {
             ] {
                 assert!(hint.split("   ").all(|pair| pair.split_once(' ').is_some()));
             }
+            // 80 columns minus the ` INSERT ` label and padding show the reply keys.
+            let shown = text.hint_reply.find("   Esc").unwrap();
+            assert!(text.hint_reply[..shown].chars().count() <= 70);
         }
     }
 

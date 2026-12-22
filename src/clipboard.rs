@@ -1,7 +1,7 @@
-//! Copying text through the session's clipboard tool, fed via stdin without a shell.
+//! Clipboard access through session tools without a shell.
 
 use crate::i18n::t;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -50,8 +50,76 @@ pub fn copy(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `tool` with `text` on stdin and waits at most `wait`. Output is discarded,
-/// so a tool that stays in the background to serve the clipboard cannot hold us.
+pub enum Content {
+    Photo(Vec<u8>),
+    Text(String),
+}
+
+fn target(types: &str) -> Option<&str> {
+    [
+        "image/png",
+        "image/jpeg",
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain",
+    ]
+    .into_iter()
+    .find_map(|want| types.lines().find(|line| line.eq_ignore_ascii_case(want)))
+}
+
+pub fn paste() -> crate::Result<Content> {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    for (session, list, get) in [
+        (
+            "WAYLAND_DISPLAY",
+            &["wl-paste", "--list-types"][..],
+            &["wl-paste", "--no-newline", "--type"][..],
+        ),
+        (
+            "DISPLAY",
+            &["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"],
+            &["xclip", "-selection", "clipboard", "-o", "-t"],
+        ),
+    ] {
+        if !set(session) {
+            continue;
+        }
+        let types = match read_tool(list, 65536) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => String::from_utf8(result?)?,
+        };
+        let mime = target(&types).ok_or(t().clipboard_empty)?;
+        let mut args = get.to_vec();
+        args.push(mime);
+        let bytes = read_tool(&args, crate::PHOTO_BYTES)?;
+        return if mime.to_ascii_lowercase().starts_with("image/") {
+            Ok(Content::Photo(bytes))
+        } else {
+            Ok(Content::Text(String::from_utf8(bytes)?))
+        };
+    }
+    Err(t().no_paste_tool.into())
+}
+
+fn read_tool(tool: &[&str], limit: u64) -> io::Result<Vec<u8>> {
+    let mut child = Command::new(tool[0])
+        .args(&tool[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let bytes = transfer(child, tool[0], WAIT, move || {
+        let mut bytes = Vec::new();
+        stdout.take(limit + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other(t().photo_size));
+    }
+    Ok(bytes)
+}
+
 fn run(tool: &[&str], text: &str, wait: Duration) -> io::Result<()> {
     let mut child = Command::new(tool[0])
         .args(&tool[1..])
@@ -61,23 +129,34 @@ fn run(tool: &[&str], text: &str, wait: Duration) -> io::Result<()> {
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let text = text.to_owned();
+    transfer(child, tool[0], wait, move || {
+        stdin.write_all(text.as_bytes())
+    })
+}
+
+// Keep both pipe I/O and process exit under the same deadline.
+fn transfer<T: Send + 'static>(
+    mut child: std::process::Child,
+    tool: &str,
+    wait: Duration,
+    io: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let (tx, rx) = mpsc::channel();
-    // A separate writer cannot block us: killing a stuck tool breaks the pipe.
-    std::thread::spawn(move || tx.send(stdin.write_all(text.as_bytes())));
+    std::thread::spawn(move || tx.send(io()));
     let deadline = Instant::now() + wait;
-    let failed = || io::Error::other(format!("{} {}", tool[0], t().tool_failed));
+    let failed = || io::Error::other(format!("{} {}", tool, t().tool_failed));
     loop {
         if let Some(status) = child.try_wait()? {
-            let written = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            return match written {
-                Ok(Ok(())) if status.success() => Ok(()),
+            let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            return match result {
+                Ok(Ok(value)) if status.success() => Ok(value),
                 _ => Err(failed()),
             };
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::other(format!("{} {}", tool[0], t().tool_silent)));
+            return Err(io::Error::other(format!("{} {}", tool, t().tool_silent)));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -86,6 +165,18 @@ fn run(tool: &[&str], text: &str, wait: Duration) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_formats_and_bounds() {
+        assert_eq!(target("UTF8_STRING\nimage/png\n"), Some("image/png"));
+        assert_eq!(
+            target("text/plain;charset=UTF-8"),
+            Some("text/plain;charset=UTF-8")
+        );
+        assert_eq!(target("image/webp"), None);
+        assert_eq!(read_tool(&["printf", "abc"], 3).unwrap(), b"abc");
+        assert!(read_tool(&["printf", "abcd"], 3).is_err());
+    }
 
     #[test]
     fn tool_order() {

@@ -936,7 +936,8 @@ fn bubble(
 }
 
 /// The attached photo: its file name, then the folder dimmed.
-fn attachment(path: &std::path::Path) -> Line<'_> {
+fn attachment(photo: &crate::Attachment) -> Line<'_> {
+    let path = photo.label();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let folder = path.parent().map(|p| format!("  {}", p.display()));
     Line::from(vec![
@@ -1611,6 +1612,7 @@ mod tests {
         assert!(!app.editor && app.focus == Focus::Write);
         assert_eq!(app.chats[0].draft.text, "Да\nн");
         assert!(render(&mut app, 80, 24).contains("Ctrl+E редактор"));
+        assert!(render(&mut app, 80, 24).contains("Ctrl+O фото"));
         app.key(&client, EDITOR).await.unwrap();
         app.key(&client, EDITOR).await.unwrap();
         assert!(!app.editor);
@@ -1626,6 +1628,29 @@ mod tests {
         let path = dir.join("кот.png");
         image::RgbImage::new(w, h).save(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn clipboard_photo_keeps_caption_and_survives_invalid_paste() {
+        use crate::{K, PASTE, clipboard::Content, ctrl_key};
+        for c in ['v', 'м'] {
+            assert_eq!(ctrl_key(Focus::Write, K::Char(c)), PASTE);
+        }
+        let path = png("clipboard", 4, 4);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut draft = Draft::default();
+        draft.insert("Фото");
+        draft.paste_content(Content::Photo(bytes)).unwrap();
+        draft
+            .paste_content(Content::Text("\r\nтест".into()))
+            .unwrap();
+        assert!(draft.paste_content(Content::Photo(vec![0])).is_err());
+        assert_eq!(draft.text, "Фото\nтест");
+        assert_eq!(
+            draft.photo.unwrap().label(),
+            std::path::Path::new("clipboard.png")
+        );
     }
 
     #[test]
@@ -1686,7 +1711,7 @@ mod tests {
         app.key(&client, ATTACH).await.unwrap();
         app.paste(&format!("'{}'", path.display()));
         app.key(&client, K::Enter).await.unwrap();
-        assert_eq!(app.chats[0].draft.photo.as_deref(), Some(path.as_path()));
+        assert_eq!(app.chats[0].draft.photo.as_ref().unwrap().label(), path);
         assert!(app.path.is_none());
         let screen = render(&mut app, 100, 24);
         assert!(screen.contains("Фото · кот.png") && screen.contains("Ctrl+O"));
@@ -1697,7 +1722,7 @@ mod tests {
         let sent = app.key(&client, SEND).await;
         assert_eq!(sent.unwrap_err().to_string(), t().caption_too_long);
         app.chats[0].draft = crate::Draft {
-            photo: Some(path.clone()),
+            photo: Some(crate::Attachment::File(path.clone())),
             reply: Some((2, "Анна: …".into())),
             ..Default::default()
         };
@@ -1705,7 +1730,7 @@ mod tests {
         let sent =
             tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, SEND)).await;
         assert!(!matches!(sent, Ok(Ok(()))));
-        assert_eq!(app.chats[0].draft.photo.as_deref(), Some(path.as_path()));
+        assert_eq!(app.chats[0].draft.photo.as_ref().unwrap().label(), path);
         assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
         // The prompt reopens with the path, an emptied path detaches the photo.
         app.focus = Focus::Write;
