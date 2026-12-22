@@ -32,7 +32,7 @@ use std::{
     env, fs, io,
     ops::Range,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -320,6 +320,8 @@ struct Draft {
     cursor: usize,
     /// Message id the draft answers and its short preview.
     reply: Option<(i32, String)>,
+    /// Local photo sent with the draft. The text becomes its optional caption.
+    photo: Option<PathBuf>,
 }
 impl Draft {
     fn insert(&mut self, text: &str) {
@@ -551,6 +553,57 @@ const BELL_GAP: Duration = Duration::from_secs(2);
 const UNREPLY: K = K::Char('\u{18}');
 /// Ctrl+E opens or collapses the popup editor in INSERT.
 const EDITOR: K = K::Char('\u{5}');
+/// Ctrl+O opens the photo path prompt in INSERT.
+const ATTACH: K = K::Char('\u{f}');
+/// Telegram limits for an uploaded photo and its caption.
+const PHOTO_BYTES: u64 = 10 * 1000 * 1000;
+const CAPTION: usize = 1024;
+
+/// Path typed or pasted into the prompt: trimmed, unquoted, `~/` expanded, made absolute.
+fn photo_path(input: &str) -> Option<PathBuf> {
+    let s = input.trim();
+    let s = ['\'', '"']
+        .into_iter()
+        .find_map(|q| s.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
+    let path = match (s.strip_prefix("~/"), env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(s),
+    };
+    Some(std::path::absolute(&path).unwrap_or(path))
+}
+
+/// Reads a JPEG or PNG file that Telegram accepts as a photo.
+fn photo_file(path: &Path) -> Result<Vec<u8>> {
+    let unreadable = |e: io::Error| format!("{} · {e}", t().photo_unreadable);
+    let meta = fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(t().not_a_file.into());
+    }
+    if meta.len() > PHOTO_BYTES {
+        return Err(t().photo_size.into());
+    }
+    let bytes = fs::read(path).map_err(unreadable)?;
+    let format = image::guess_format(&bytes).ok();
+    if !matches!(
+        format,
+        Some(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+    ) {
+        return Err(t().photo_format.into());
+    }
+    let reader = image::ImageReader::with_format(io::Cursor::new(&bytes), format.unwrap());
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("{} · {e}", t().photo_format))?;
+    if w + h > 10_000 || w.max(h) > w.min(h) * 20 {
+        return Err(t().photo_shape.into());
+    }
+    Ok(bytes)
+}
+
 /// F2, or Ctrl+Enter when the terminal reports it, sends the draft in INSERT.
 /// Plain Enter always starts a new line.
 const SEND: K = K::F(2);
@@ -563,6 +616,7 @@ fn ctrl_key(focus: Focus, code: K) -> K {
         (Focus::Chats | Focus::History, K::Char('p' | 'з')) => K::Char('/'),
         (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
         (Focus::Write, K::Char('e' | 'у')) => EDITOR,
+        (Focus::Write, K::Char('o' | 'щ')) => ATTACH,
         (Focus::Write, K::Enter) => SEND,
         // Unbound Ctrl+letter must not type or trigger the plain letter.
         (_, K::Char(_)) => K::Null,
@@ -901,6 +955,8 @@ struct App {
     markdown: bool,
     /// First visible row of the Markdown preview, clamped by drawing.
     markdown_top: usize,
+    /// The photo path prompt of the open chat's draft, while it is being typed.
+    path: Option<Draft>,
 }
 
 impl App {
@@ -1462,6 +1518,10 @@ impl App {
     }
     async fn key(&mut self, client: &Client, key: K) -> Result<()> {
         self.status.clear();
+        // The prompt belongs to the INSERT it was opened in.
+        if self.focus != Focus::Write {
+            self.path = None
+        }
         if self.image.is_some() {
             if matches!(key, K::Esc | K::Enter | K::Char('q')) {
                 self.image = None
@@ -1511,6 +1571,18 @@ impl App {
             }
         }
         match self.focus {
+            Focus::Write if let Some(path) = &mut self.path => match key {
+                K::Esc => self.path = None,
+                K::Enter => {
+                    let photo = photo_path(&path.text);
+                    if let Some(photo) = &photo {
+                        photo_file(photo)?;
+                    }
+                    self.chats[index.unwrap()].draft.photo = photo;
+                    self.path = None
+                }
+                _ => path.key(key),
+            },
             Focus::Write => {
                 let i = index.unwrap();
                 let draft = &mut self.chats[i].draft;
@@ -1545,6 +1617,13 @@ impl App {
                     K::Tab if self.editor => {}
                     K::Tab => self.focus = Focus::Chats,
                     UNREPLY => draft.reply = None,
+                    ATTACH if !self.editor => {
+                        let mut path = Draft::default();
+                        if let Some(photo) = &draft.photo {
+                            path.insert(&photo.to_string_lossy())
+                        }
+                        self.path = Some(path)
+                    }
                     K::F(3) => {}
                     SEND => self.send(client, i).await?,
                     K::Enter => draft.insert("\n"),
@@ -1687,6 +1766,7 @@ impl App {
         let text = pasted(text);
         match self.focus {
             Focus::Write if self.markdown => {}
+            Focus::Write if let Some(path) = &mut self.path => path.insert(&clean(&text)),
             Focus::Write => {
                 let i = self.index().unwrap();
                 self.chats[i].draft.insert(&text);
@@ -1698,18 +1778,33 @@ impl App {
             _ => {}
         }
     }
-    /// Sends the draft of chat `i`. On failure the text and reply target stay for another try.
+    /// Sends the draft of chat `i`, with its photo if attached.
+    /// On failure the text, photo and reply target stay for another try.
     async fn send(&mut self, client: &Client, i: usize) -> Result<()> {
         let chat = &mut self.chats[i];
-        if chat.draft.text.trim().is_empty() {
+        let draft = &chat.draft;
+        if draft.text.trim().is_empty() && draft.photo.is_none() {
             return Ok(());
         }
-        if chat.draft.text.chars().count() > 4096 {
+        let count = draft.text.chars().count();
+        if draft.photo.is_some() && count > CAPTION {
+            return Err(t().caption_too_long.into());
+        }
+        if count > 4096 {
             return Err(t().too_long.into());
         }
-        let message = InputMessage::new()
-            .text(chat.draft.text.clone())
-            .reply_to(chat.draft.reply.as_ref().map(|r| r.0));
+        let mut message = InputMessage::new()
+            .text(draft.text.clone())
+            .reply_to(draft.reply.as_ref().map(|r| r.0));
+        if let Some(path) = &draft.photo {
+            let bytes = photo_file(path)?;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let size = bytes.len();
+            let uploaded = client
+                .upload_stream(&mut io::Cursor::new(bytes), size, name.unwrap_or_default())
+                .await?;
+            message = message.photo(uploaded);
+        }
         let sent = client.send_message(chat.peer, message).await?;
         chat.draft = Draft::default();
         self.arrived(i, sent.clone().into());
@@ -1941,7 +2036,8 @@ impl App {
                 continue;
             }
             let old_load = self.load;
-            let sending = self.focus == Focus::Write && !self.markdown && key == SEND;
+            let sending =
+                self.focus == Focus::Write && !self.markdown && self.path.is_none() && key == SEND;
             let forwarding = self.image.is_none() && self.confirming() && key == SEND;
             let refresh = !self.overlay()
                 && matches!(self.focus, Focus::History | Focus::Chats)

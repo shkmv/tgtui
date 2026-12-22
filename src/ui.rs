@@ -228,6 +228,7 @@ impl App {
                     t.hint_unread
                 }
                 Focus::History => t.hint_history,
+                Focus::Write if self.path.is_some() => t.hint_path,
                 Focus::Write if self.markdown => t.hint_preview,
                 Focus::Write if self.editor => t.hint_editor,
                 Focus::Write
@@ -269,7 +270,8 @@ impl App {
             h,
         );
         let count = draft.text.chars().count();
-        let count = format!(" {count}/4096 ").fg(if count > 4096 {
+        let limit = if draft.photo.is_some() { 1024 } else { 4096 };
+        let count = format!(" {count}/{limit} ").fg(if count > limit {
             pal().warning
         } else {
             pal().dim
@@ -293,14 +295,19 @@ impl App {
         f.render_widget(Clear, popup);
         f.render_widget(block, popup);
         let reply = draft.reply.as_ref().filter(|_| inner.height > 2);
-        let [replying, text] = Layout::vertical([
+        let photo = draft.photo.as_ref().filter(|_| inner.height > 3);
+        let [replying, attached, text] = Layout::vertical([
             Constraint::Length(u16::from(reply.is_some())),
+            Constraint::Length(u16::from(photo.is_some())),
             Constraint::Min(0),
         ])
         .areas(inner);
         if let Some((_, preview)) = reply {
             let label = vec![t().reply.fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), replying);
+        }
+        if let Some(photo) = photo {
+            f.render_widget(attachment(photo), attached);
         }
         if text.is_empty() {
             return;
@@ -420,20 +427,7 @@ impl App {
         let prompt = row(inner, 0);
         fill(f, prompt, pal().out);
         f.render_widget(" ❯ ".fg(pal().blue), prompt);
-        let field = pad(prompt, 3);
-        let draft = &picker.query;
-        let mut start = draft.cursor;
-        let mut x = 0;
-        for (i, g) in draft.text[..draft.cursor].grapheme_indices(true).rev() {
-            let width = Span::raw(g).width() as u16;
-            if x + width >= field.width {
-                break;
-            }
-            start = i;
-            x += width;
-        }
-        f.render_widget(&draft.text[start..], field);
-        f.set_cursor_position((field.x + x, field.y));
+        one_line(f, pad(prompt, 3), &picker.query);
         let gap = if inner.height > 5 { 2 } else { 1 };
         let rows = usize::from(inner.height - gap);
         if picker.hits.is_empty() {
@@ -616,10 +610,16 @@ impl App {
             }
             if self.typing.contains_key(&chat.peer.id) {
                 f.render_widget(t().typing.fg(pal().mint).italic(), preview)
-            } else if !chat.draft.text.is_empty() {
+            } else if !chat.draft.text.is_empty() || chat.draft.photo.is_some() {
                 f.render_widget(
                     Line::from(vec![
                         t().draft.fg(pal().amber),
+                        if chat.draft.photo.is_some() {
+                            "📎 "
+                        } else {
+                            ""
+                        }
+                        .fg(pal().amber),
                         clean(&chat.draft.text).fg(muted),
                     ]),
                     preview,
@@ -658,17 +658,32 @@ impl App {
             1
         };
         let reply = chat.draft.reply.as_ref().filter(|_| r.height >= 10);
-        let [head, body, picking, replying, input] = Layout::vertical([
+        // The path prompt shows in any height, the attached photo like the reply.
+        let path = self.path.as_ref().filter(|_| writing);
+        let photo = chat.draft.photo.as_ref().filter(|_| r.height >= 10);
+        let [head, body, picking, replying, attached, input] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
             Constraint::Length(u16::from(self.react.is_some())),
             Constraint::Length(u16::from(reply.is_some())),
+            Constraint::Length(u16::from(path.is_some() || photo.is_some())),
             Constraint::Length(if r.height < 10 { 1 } else { rows + 2 }),
         ])
         .areas(r);
         if let Some((_, preview)) = reply {
             let label = vec![t().reply.fg(pal().blue), preview.as_str().fg(pal().dim)];
             f.render_widget(Line::from(label), pad(replying, 3));
+        }
+        if let Some(path) = path {
+            let area = pad(attached, 3);
+            let label = t().photo_path.fg(pal().blue);
+            let [label_area, field] =
+                Layout::horizontal([Constraint::Length(label.width() as u16), Constraint::Min(0)])
+                    .areas(area);
+            f.render_widget(label, label_area);
+            one_line(f, field, path);
+        } else if let Some(photo) = photo {
+            f.render_widget(attachment(photo), pad(attached, 3));
         }
         if let Some(react) = &self.react {
             let remove = if picking.width >= 52 {
@@ -734,7 +749,7 @@ impl App {
                 .collect::<Vec<_>>();
             f.render_widget(Paragraph::new(visible), text);
             // The popup editor owns the cursor, its preview shows none.
-            if writing && !self.editor && !text.is_empty() {
+            if writing && !self.editor && path.is_none() && !text.is_empty() {
                 f.set_cursor_position((text.x + x, text.y + (y - offset) as u16))
             }
         }
@@ -918,6 +933,33 @@ fn bubble(
     let msg = Paragraph::new(lines).wrap(Wrap { trim: false });
     let h = msg.line_count(w) as u16 + if post.forward.is_some() { 2 } else { 0 };
     (msg, w + 2, h)
+}
+
+/// The attached photo: its file name, then the folder dimmed.
+fn attachment(path: &std::path::Path) -> Line<'_> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let folder = path.parent().map(|p| format!("  {}", p.display()));
+    Line::from(vec![
+        t().attached.fg(pal().blue),
+        clean(&name).fg(pal().text),
+        clean(&folder.unwrap_or_default()).fg(pal().dim),
+    ])
+}
+
+/// One-line input scrolled to keep the cursor in `field`, which gets the terminal cursor.
+fn one_line(f: &mut Frame, field: Rect, draft: &Draft) {
+    let mut start = draft.cursor;
+    let mut x = 0;
+    for (i, g) in draft.text[..draft.cursor].grapheme_indices(true).rev() {
+        let width = Span::raw(g).width() as u16;
+        if x + width >= field.width {
+            break;
+        }
+        start = i;
+        x += width;
+    }
+    f.render_widget(&draft.text[start..], field);
+    f.set_cursor_position((field.x + x, field.y));
 }
 
 /// Rows of the draft wrapped at `width` and the cursor column and row.
@@ -1575,6 +1617,111 @@ mod tests {
         app.key(&client, K::Esc).await.unwrap();
         assert!(app.focus == Focus::History);
         assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+    }
+
+    /// Writes a `w`×`h` PNG into a fresh directory for one test.
+    fn png(test: &str, w: u32, h: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tgtui-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("кот.png");
+        image::RgbImage::new(w, h).save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn photo_files_and_paths() {
+        use crate::{photo_file, photo_path};
+        let path = png("photo-files", 4, 3);
+        let dir = path.parent().unwrap();
+        assert!(photo_file(&path).unwrap().starts_with(b"\x89PNG"));
+        let error = |p: &std::path::Path| photo_file(p).unwrap_err().to_string();
+        assert_eq!(error(dir), t().not_a_file);
+        assert!(error(&dir.join("нет.png")).starts_with(t().photo_unreadable));
+        std::fs::write(dir.join("a.gif"), b"GIF89a").unwrap();
+        assert_eq!(error(&dir.join("a.gif")), t().photo_format);
+        image::RgbImage::new(41, 2)
+            .save(dir.join("long.png"))
+            .unwrap();
+        assert_eq!(error(&dir.join("long.png")), t().photo_shape);
+        let name = path.to_str().unwrap();
+        for typed in [
+            name.to_string(),
+            format!("  '{name}' "),
+            format!("\"{name}\""),
+        ] {
+            assert_eq!(photo_path(&typed).as_deref(), Some(path.as_path()));
+        }
+        assert_eq!(photo_path(" '' "), None);
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(photo_path("~/a.jpg"), Some(home.join("a.jpg")));
+        assert!(photo_path("a.jpg").unwrap().is_absolute());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn photo_prompt_attach_detach_and_failed_send() {
+        use crate::{ATTACH, K, SEND, ctrl_key};
+        assert!(ctrl_key(Focus::Write, K::Char('o')) == ATTACH);
+        assert!(ctrl_key(Focus::Write, K::Char('щ')) == ATTACH);
+        assert!(ctrl_key(Focus::History, K::Char('o')) == K::Null);
+        let client = test_client();
+        let mut app = fixture();
+        let path = png("photo-prompt", 4, 3);
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::write(dir.join("notes.txt"), "текст").unwrap();
+        app.key(&client, K::Char('i')).await.unwrap();
+        app.key(&client, ATTACH).await.unwrap();
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Путь к фото:") && screen.contains("пустой снимает"));
+        // Pasted text goes to the path, a rejected file keeps the prompt open.
+        app.paste(dir.join("notes.txt").to_str().unwrap());
+        let sent = app.key(&client, K::Enter).await;
+        assert_eq!(sent.unwrap_err().to_string(), t().photo_format);
+        assert!(app.path.is_some() && app.chats[0].draft.photo.is_none());
+        assert_eq!(app.chats[0].draft.text, "");
+        // Esc cancels the prompt, F2 there sends nothing.
+        app.key(&client, SEND).await.unwrap();
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.path.is_none() && app.focus == Focus::Write);
+        app.key(&client, ATTACH).await.unwrap();
+        app.paste(&format!("'{}'", path.display()));
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.chats[0].draft.photo.as_deref(), Some(path.as_path()));
+        assert!(app.path.is_none());
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Фото · кот.png") && screen.contains("Ctrl+O"));
+        assert!(screen.contains("Черновик  📎"));
+        assert!(app.chats[1..].iter().all(|c| c.draft.photo.is_none()));
+        // A caption over 1024 characters stops before any upload.
+        app.paste(&"ж".repeat(1025));
+        let sent = app.key(&client, SEND).await;
+        assert_eq!(sent.unwrap_err().to_string(), t().caption_too_long);
+        app.chats[0].draft = crate::Draft {
+            photo: Some(path.clone()),
+            reply: Some((2, "Анна: …".into())),
+            ..Default::default()
+        };
+        // Without a connection the upload fails and the photo and reply stay, no caption needed.
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, SEND)).await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert_eq!(app.chats[0].draft.photo.as_deref(), Some(path.as_path()));
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
+        // The prompt reopens with the path, an emptied path detaches the photo.
+        app.focus = Focus::Write;
+        app.key(&client, ATTACH).await.unwrap();
+        assert_eq!(app.path.as_ref().unwrap().text, path.to_str().unwrap());
+        for _ in path.to_str().unwrap().chars() {
+            app.key(&client, K::Backspace).await.unwrap();
+        }
+        app.key(&client, K::Enter).await.unwrap();
+        assert!(app.chats[0].draft.photo.is_none() && app.path.is_none());
+        // A prompt left open does not follow into another INSERT.
+        app.key(&client, ATTACH).await.unwrap();
+        app.focus = Focus::History;
+        app.key(&client, K::Char('i')).await.unwrap();
+        assert!(app.path.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
