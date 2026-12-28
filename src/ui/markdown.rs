@@ -1,10 +1,12 @@
-//! Compact display of raw Markdown in message text. Sending never goes through here.
+//! Compact display of raw Markdown in message text, and its conversion for sending.
 mod rich;
+mod send;
 
 use super::pal;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
 pub use rich::Format;
+pub use send::outgoing;
 
 /// Display lines of `text`. Text without Markdown, with intraword emphasis or empty
 /// blocks, or whose letters and digits the rendering would drop, is shown line by line as is.

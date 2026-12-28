@@ -1213,7 +1213,7 @@ struct App {
     /// Text width and first visible row of the popup editor, kept by drawing.
     editor_width: u16,
     editor_top: usize,
-    /// The popup editor shows the draft read-only as rendered Markdown.
+    /// The popup editor shows the draft read-only as it will be sent.
     markdown: bool,
     /// First visible row of the Markdown preview, clamped by drawing.
     markdown_top: usize,
@@ -2247,8 +2247,10 @@ impl App {
         if count > 4096 {
             return Err(t().too_long.into());
         }
+        let (text, entities) = ui::markdown::outgoing(&draft.text);
         let mut message = InputMessage::new()
-            .text(draft.text.clone())
+            .text(text)
+            .fmt_entities(entities)
             .reply_to(draft.reply.as_ref().map(|r| r.0));
         if let Some(photo) = &draft.photo {
             let file;

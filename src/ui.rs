@@ -321,7 +321,10 @@ impl App {
             if draft.text.trim().is_empty() {
                 return center(f, text, t().draft_empty);
             }
-            let preview = Paragraph::new(markdown::lines(&draft.text)).wrap(Wrap { trim: false });
+            // Exactly what will be sent, drawn as the history will draw it.
+            let (sent, entities) = markdown::outgoing(&draft.text);
+            let lines = markdown::Format::new(Some(&entities), None).lines(&sent);
+            let preview = Paragraph::new(lines).wrap(Wrap { trim: false });
             let bottom = preview
                 .line_count(text.width)
                 .saturating_sub(text.height.into());
@@ -1938,7 +1941,7 @@ mod tests {
         app.key(&client, K::F(3)).await.unwrap();
         app.key(&client, EDITOR).await.unwrap();
         assert!(!app.markdown && !app.editor);
-        // Sending still takes the raw text.
+        // The draft itself keeps its Markdown.
         assert_eq!(app.chats[0].draft.text, text);
     }
 
