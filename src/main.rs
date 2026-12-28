@@ -266,6 +266,7 @@ struct Post {
     text: String,
     /// Original text or caption for copying, without media labels.
     source: String,
+    format: ui::markdown::Format,
     photo: Option<Media>,
     preview: Option<image::DynamicImage>,
     /// Incoming message that mentions the user or replies to them.
@@ -315,9 +316,17 @@ impl From<Message> for Post {
     fn from(m: Message) -> Self {
         let media = m.media();
         let t = t();
+        let format = ui::markdown::Format::new(m.fmt_entities(), m.rich_message());
+        // A rich message leaves the plain text empty.
+        let source = if m.rich_message().is_some() {
+            let lines: Vec<_> = (format.lines("").iter().map(|l| l.to_string())).collect();
+            lines.join("\n")
+        } else {
+            m.text().to_owned()
+        };
         let mut text = match &media {
             Some(media) if photo::supported(media) => format!("{}  ", t.photo),
-            Some(Media::WebPage(_)) | None if !m.text().is_empty() => String::new(),
+            Some(Media::WebPage(_)) | None if !source.is_empty() => String::new(),
             Some(Media::Sticker(s)) => format!("{}  {}  ", t.sticker, clean(s.emoji())),
             Some(Media::Document(d)) => clean(d.name().unwrap_or(t.file)),
             Some(Media::Poll(p)) => {
@@ -328,10 +337,10 @@ impl From<Message> for Post {
             None if m.forward_header().is_some() => t.unavailable.to_owned(),
             None => t.event.to_owned(),
         };
-        if !text.is_empty() && !text.ends_with(' ') && !m.text().is_empty() {
+        if !text.is_empty() && !text.ends_with(' ') && !source.is_empty() {
             text.push('\n');
         }
-        text.extend(m.text().chars().filter(printable));
+        text.extend(source.chars().filter(printable));
         let (mentioned, unread_mention) = mention(&m);
         Self {
             mentioned,
@@ -347,7 +356,8 @@ impl From<Message> for Post {
             out: m.outgoing(),
             date: m.date(),
             text,
-            source: m.text().to_owned(),
+            source,
+            format,
             preview: media
                 .as_ref()
                 .filter(|m| photo::supported(m))

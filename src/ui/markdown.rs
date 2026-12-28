@@ -1,7 +1,10 @@
 //! Compact display of raw Markdown in message text. Sending never goes through here.
+mod rich;
+
 use super::pal;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
+pub use rich::Format;
 
 /// Display lines of `text`. Text without Markdown, with intraword emphasis or empty
 /// blocks, or whose letters and digits the rendering would drop, is shown line by line as is.

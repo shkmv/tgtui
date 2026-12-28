@@ -5,7 +5,7 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-mod markdown;
+pub mod markdown;
 
 pub const SPLIT: u16 = 78;
 /// Colors of the current Omarchy theme, or the original palette without one.
@@ -918,15 +918,20 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
     if let Some(label) = &post.forward {
         lines.push(Line::from(label.as_str()).fg(pal().amber).bold());
     }
+    let caption: String = post.source.chars().filter(crate::printable).collect();
     if let Some(preview) = &post.preview {
         lines.extend(photo::lines(preview, width.min(38), height));
         // The picture replaces the media label in `text`, so only the caption follows.
-        let caption: String = post.source.chars().filter(crate::printable).collect();
         if !caption.is_empty() {
-            lines.extend(markdown::lines(&caption))
+            lines.extend(post.format.lines(&post.source))
         }
-    } else {
+    } else if let markdown::Format::Plain = post.format {
         lines.extend(markdown::lines(&post.text));
+    } else {
+        // Formatting covers the message itself, not the media label before it.
+        let label = post.text.strip_suffix(&caption).unwrap_or_default();
+        lines.extend(label.trim_end().lines().map(Line::from));
+        lines.extend(post.format.lines(&post.source))
     }
     if !post.reactions.is_empty() {
         let spans = post
@@ -1119,6 +1124,7 @@ mod tests {
             mentioned: false,
             unread_mention: false,
             fragile: false,
+            format: Default::default(),
         }
     }
 
