@@ -28,7 +28,7 @@ use grammers_session::{
 use i18n::t;
 use ratatui::DefaultTerminal;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs, io,
     ops::Range,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -137,12 +137,12 @@ struct React {
     choice: usize,
 }
 
-/// One message being forwarded, pinned to its source chat and id and, once chosen, to the
+/// Messages being forwarded, pinned to their source chat and ids and, once chosen, to the
 /// destination, so list refreshes and history reloads cannot retarget it.
 struct Forward {
     from: PeerRef,
-    msg: i32,
-    /// Short preview of the source message for the confirmation.
+    msgs: Vec<i32>,
+    /// Short preview of the source messages for the confirmation.
     snippet: String,
     /// Destination and its title; `None` while the chat picker is open.
     to: Option<(PeerRef, String)>,
@@ -979,6 +979,8 @@ async fn rest_of_dialogs(
 }
 
 const PAGE: usize = 50;
+/// Telegram forwards at most this many messages in one request.
+const MARKS: usize = 100;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Load {
@@ -1180,6 +1182,9 @@ struct App {
     load: Load,
     unread_id: Option<i32>,
     selected: usize,
+    /// Messages of the open chat marked for copying or forwarding, oldest first. Kept whole,
+    /// so marks outlive the loaded page.
+    marked: BTreeMap<i32, Post>,
     bottom: usize,
     receipt: Option<Receipt>,
     scroll: u16,
@@ -1479,6 +1484,16 @@ impl App {
                 self.chats[i].last = Some(post.clone());
             }
         }
+        // Marked messages follow edits and drop out when deleted.
+        if let (Some(newest), Some(oldest)) = (batch.posts.first(), batch.posts.last()) {
+            self.marked.retain(|&id, marked| {
+                let post = batch.posts.iter().find(|p| p.id == id);
+                if let Some(post) = post {
+                    marked.clone_from(post)
+                }
+                post.is_some() || id < oldest.id || batch.more && id > newest.id
+            });
+        }
         // History shows Telegram's current mention marks, including ones read elsewhere.
         for post in batch.posts.iter().filter(|p| !p.out) {
             self.mention_state(i, post.id, post.unread_mention);
@@ -1572,15 +1587,20 @@ impl App {
             SEND => {
                 let Some(Forward {
                     from,
-                    msg,
+                    msgs,
                     to: Some((to, _)),
                     ..
-                }) = self.forward
+                }) = &self.forward
                 else {
                     return Ok(());
                 };
-                let result = client.forward_messages(to, &[msg], from).await;
-                let post = result.map(|sent| sent.into_iter().next().flatten().map(Post::from));
+                let result = client.forward_messages(*to, msgs, *from).await;
+                // The newest copy stands for all of them, a missing one leaves the forward
+                // unconfirmed.
+                let post = result.map(|sent| {
+                    let sent: Option<Vec<_>> = sent.into_iter().collect();
+                    sent?.into_iter().max_by_key(|m| m.id()).map(Post::from)
+                });
                 self.forwarded(post)?
             }
             _ => {}
@@ -1625,7 +1645,8 @@ impl App {
                 format!("{} · {e}", t().forward_failed).into()
             });
         }
-        self.forward = None;
+        let count = self.forward.take().map_or(0, |f| f.msgs.len());
+        self.marked.clear();
         // A history poll started before the forward would miss the copy in the open chat.
         self.repoll |= open;
         if let Ok(Some(mut post)) = result {
@@ -1634,7 +1655,11 @@ impl App {
             if let Some(i) = self.find(to.id) {
                 self.arrived(i, post);
             }
-            self.status = format!("{} · {title}", t().forward_done);
+            self.status = if count > 1 {
+                format!("{}: {count} · {title}", t().forward_done_many)
+            } else {
+                format!("{} · {title}", t().forward_done)
+            };
         } else {
             // The request went through, so the destination may have the copy anyway.
             self.stale = true;
@@ -1649,6 +1674,23 @@ impl App {
         self.stale = true;
         self.repoll |= to.is_some() && self.index().map(|i| self.chats[i].peer.id) == to;
         t().check_history
+    }
+    /// What `y` and `F` act on: the marked messages, oldest first, or else the selected one.
+    fn targets(&self) -> Vec<&Post> {
+        if self.marked.is_empty() {
+            let selected = self.posts.as_ref().and_then(|p| p.get(self.selected));
+            selected.into_iter().collect()
+        } else {
+            self.marked.values().collect()
+        }
+    }
+    /// Opens the history after the chat position moved from `old`. Marks belong to one chat.
+    fn reopen(&mut self, old: Option<(PeerId, i32, i32)>) {
+        if old.map(|p| p.0) != self.chat_position().map(|p| p.0) {
+            self.marked.clear()
+        }
+        self.unread_id = None;
+        self.jump(Load::Open);
     }
     fn jump(&mut self, load: Load) {
         // The picker's message leaves the screen with the history.
@@ -1873,6 +1915,7 @@ impl App {
             K::Char('А') => K::Char('F'),
             K::Char('у') => K::Char('e'),
             K::Char('н') => K::Char('y'),
+            K::Char('м') => K::Char('v'),
             K::Char('ь') => K::Char('m'),
             K::Char('й') => K::Char('q'),
             _ => key,
@@ -2032,6 +2075,19 @@ impl App {
                 _ => self.navigate(key),
             },
             Focus::History => match key {
+                K::Esc if !self.marked.is_empty() => self.marked.clear(),
+                K::Char('v')
+                    if let Some(post) = (self.posts.as_ref())
+                        .and_then(|p| p.get(self.selected))
+                        .filter(|p| p.id > 0) =>
+                {
+                    if self.marked.remove(&post.id).is_some() {
+                    } else if self.marked.len() < MARKS {
+                        self.marked.insert(post.id, post.clone());
+                    } else {
+                        self.status = format!("{}: {MARKS}", t().mark_limit)
+                    }
+                }
                 K::Esc | K::Left | K::Tab => self.focus = Focus::Chats,
                 K::PageDown if self.posts.as_ref().is_some_and(|p| !p.is_empty()) => {
                     self.scroll = self.scroll.saturating_add(1)
@@ -2068,14 +2124,18 @@ impl App {
                 }
                 UNREPLY if let Some(i) = index => self.chats[i].draft.reply = None,
                 K::Char('F')
-                    if let Some(post) = (self.posts.as_ref())
-                        .and_then(|p| p.get(self.selected))
-                        .filter(|p| p.id > 0) =>
+                    if let posts = self.targets()
+                        && let Some(post) = posts.first().filter(|p| p.id > 0) =>
                 {
+                    let snippet = if posts.len() > 1 {
+                        format!("{}: {} · {}", t().marked, posts.len(), quote(post))
+                    } else {
+                        quote(post)
+                    };
                     self.forward = Some(Forward {
                         from: self.chats[index.unwrap()].peer,
-                        msg: post.id,
-                        snippet: quote(post),
+                        msgs: posts.iter().map(|p| p.id).collect(),
+                        snippet,
                         to: None,
                     });
                     self.picker
@@ -2096,13 +2156,20 @@ impl App {
                     });
                 }
                 K::Char('y')
-                    if let Some(post) = self.posts.as_ref().and_then(|p| p.get(self.selected)) =>
+                    if let posts = self.targets()
+                        && !posts.is_empty() =>
                 {
-                    self.status = if post.source.trim().is_empty() {
+                    let texts: Vec<_> = (posts.iter().map(|p| p.source.as_str()))
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    self.status = if texts.is_empty() {
                         t().nothing_to_copy.into()
                     } else {
-                        match clipboard::copy(&post.source) {
-                            Ok(()) => t().copied.into(),
+                        match clipboard::copy(&texts.join("\n\n")) {
+                            Ok(()) => {
+                                self.marked.clear();
+                                t().copied.into()
+                            }
                             Err(e) => format!("{} · {e}", t().copy_failed),
                         }
                     }
@@ -2321,8 +2388,7 @@ impl App {
                                 if let Some(job) = task.take() {
                                     job.abort()
                                 }
-                                self.unread_id = None;
-                                self.jump(Load::Open);
+                                self.reopen(old);
                             }
                         }
                         Ok(more) if !more.is_empty() => {
@@ -2505,8 +2571,7 @@ impl App {
                 next = Instant::now() + Duration::from_millis(180);
             }
             if changed {
-                self.unread_id = None;
-                self.jump(Load::Open);
+                self.reopen(old);
             }
         }
     }

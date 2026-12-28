@@ -215,6 +215,7 @@ impl App {
                 Focus::Chats => t.hint_chats,
                 Focus::Search => t.hint_search,
                 Focus::History if self.react.is_some() => t.hint_react,
+                Focus::History if !self.marked.is_empty() => t.hint_marked,
                 Focus::History
                     if self
                         .posts
@@ -779,6 +780,10 @@ impl App {
                 format!("@{}", chat.mentions).fg(pal().warning).bold(),
             ])
         }
+        if !self.marked.is_empty() {
+            let label = format!("  {}: {}", t().marked, self.marked.len());
+            title.push(label.fg(pal().mint).bold())
+        }
         if self.typing.contains_key(&chat.peer.id) {
             title.push(format!("  {}", t().typing).fg(pal().mint).italic())
         }
@@ -823,7 +828,8 @@ impl App {
                 let found = target.and_then(|id| posts.iter().find(|p| p.id == id));
                 found.map_or_else(|| t().reply_to_message.into(), quote)
             });
-            let (msg, w, h) = bubble(post, reply, body.width, today, read_out);
+            let marked = self.marked.contains_key(&post.id);
+            let (msg, w, h) = bubble(post, reply, body.width, today, read_out, marked);
             cards.push((msg, w, h));
             used += usize::from(h) + 1;
             if idx == selected {
@@ -956,9 +962,13 @@ fn bubble(
     width: u16,
     today: jiff::civil::Date,
     read_out: Option<i32>,
+    marked: bool,
 ) -> (Paragraph<'_>, u16, u16) {
     let stamp = date(post.date, today, t().long_date);
     let mut header = Vec::new();
+    if marked {
+        header.extend(["●".fg(pal().mint).bold(), " ".into()])
+    }
     // Mentions and replies to the user stand out, unread ones the most.
     if post.unread_mention {
         header.extend(["@".fg(pal().base).bg(pal().warning).bold(), " ".into()])
@@ -2924,7 +2934,7 @@ mod tests {
         app.key(&client, K::Enter).await.unwrap();
         assert!(app.confirming() && app.focus == Focus::History);
         let forward = app.forward.as_ref().unwrap();
-        assert_eq!((forward.from, forward.msg), (source, 2));
+        assert_eq!((forward.from, forward.msgs.as_slice()), (source, &[2][..]));
         let to = forward.to.as_ref().unwrap();
         assert_eq!(to.1, "Книжный клуб");
         // The open chat, folder, selection and drafts stay put.
@@ -2972,12 +2982,108 @@ mod tests {
             emoji: Default::default(),
         });
         let forward = app.forward.as_ref().unwrap();
-        assert_eq!((forward.from.id, forward.msg), (source.id, 2));
+        assert_eq!(
+            (forward.from.id, forward.msgs.as_slice()),
+            (source.id, &[2][..])
+        );
         assert_eq!(forward.to.as_ref().unwrap().1, "Книжный клуб");
         assert!(render(&mut app, 100, 24).contains("Анна: Поедем сегодня"));
 
         app.key(&client, K::Esc).await.unwrap();
         assert!(app.forward.is_none() && !app.overlay() && app.focus == Focus::History);
+    }
+
+    #[tokio::test]
+    async fn marked_messages_copy_and_forward_together() {
+        use crate::{Batch, K, clipboard::COPIED};
+        let client = test_client();
+        let mut app = forward_fixture();
+        let batch = |posts: Vec<Post>, more| Batch {
+            posts,
+            more,
+            emoji: Default::default(),
+        };
+        // Marked newest first, copied oldest first; a message without text is skipped.
+        app.posts.as_mut().unwrap()[1].source.clear();
+        assert_eq!(app.normal_key(K::Char('м')), K::Char('v'));
+        for pos in [0, 1, 2] {
+            app.selected = pos;
+            app.key(&client, K::Char('v')).await.unwrap();
+        }
+        app.selected = 3;
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("Выделено: 3") && screen.contains("● Анна"));
+        assert!(screen.contains("Esc снять всё"));
+        app.key(&client, K::Char('y')).await.unwrap();
+        assert_eq!(
+            COPIED.with(|c| c.take()),
+            ["Поедем сегодня на набережную? Там открылась новая выставка.\n\nТогда до встречи!"]
+        );
+        assert!(app.marked.is_empty());
+
+        // A second `v` unmarks, Esc drops every mark before it leaves the history.
+        for marked in [1, 0, 1] {
+            app.key(&client, K::Char('v')).await.unwrap();
+            assert_eq!(app.marked.len(), marked);
+        }
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.marked.is_empty() && app.focus == Focus::History);
+
+        for pos in [0, 2] {
+            app.selected = pos;
+            app.key(&client, K::Char('v')).await.unwrap();
+        }
+        // Another page keeps the marks outside it, an edit updates them.
+        let older = Post {
+            id: 2,
+            ..post("Анна", "правка")
+        };
+        app.apply_history(batch(vec![older], true));
+        assert_eq!(app.marked.keys().copied().collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(app.marked[&2].source, "правка");
+        app.selected = 0;
+        app.key(&client, K::Char('F')).await.unwrap();
+        app.paste("клуб");
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.forward.as_ref().unwrap().msgs, [2, 4]);
+        assert!(render(&mut app, 100, 24).contains("Выделено: 2 · Анна: правка"));
+        // Cancelling keeps the marks, success clears them.
+        app.key(&client, K::Esc).await.unwrap();
+        assert_eq!(app.marked.len(), 2);
+        app.key(&client, K::Char('F')).await.unwrap();
+        app.paste("клуб");
+        app.key(&client, K::Enter).await.unwrap();
+        app.forwarded(Ok(Some(Post {
+            id: 60,
+            ..post("Вы", "x")
+        })))
+        .unwrap();
+        assert_eq!(app.status, "Переслано сообщений: 2 · Книжный клуб");
+        assert!(app.marked.is_empty());
+
+        // A deleted message loses its mark.
+        app.marked.insert(4, post("Анна", "x"));
+        let left = Post {
+            id: 3,
+            ..post("Вы", "x")
+        };
+        app.apply_history(batch(vec![left], false));
+        assert!(app.marked.is_empty());
+
+        // Marks survive reopening the same chat, never a move to another one.
+        app.marked.insert(3, post("Вы", "x"));
+        app.reopen(app.chat_position());
+        assert_eq!(app.marked.len(), 1);
+        let old = app.chat_position();
+        app.folders[0].row = 1;
+        app.reopen(old);
+        assert!(app.marked.is_empty());
+
+        // Telegram's limit for one forward.
+        app.marked = (1000..1100).map(|id| (id, post("Анна", "x"))).collect();
+        app.posts = Some(vec![post("Анна", "x")]);
+        app.key(&client, K::Char('v')).await.unwrap();
+        assert!(app.marked.len() == 100 && app.status.contains("100"));
     }
 
     #[tokio::test]
@@ -2987,7 +3093,7 @@ mod tests {
         let mut app = forward_fixture();
         app.forward = Some(Forward {
             from: app.chats[0].peer,
-            msg: 2,
+            msgs: vec![2],
             snippet: "Анна: Поедем".into(),
             to: Some((app.chats[3].peer, app.chats[3].title.clone())),
         });
@@ -3020,7 +3126,7 @@ mod tests {
         let confirm = |app: &mut App, to: usize| {
             app.forward = Some(Forward {
                 from: app.chats[0].peer,
-                msg: 2,
+                msgs: vec![2],
                 snippet: "Анна: Поедем".into(),
                 to: Some((app.chats[to].peer, app.chats[to].title.clone())),
             })
