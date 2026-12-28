@@ -224,6 +224,9 @@ impl App {
                 {
                     t.hint_photo_post
                 }
+                Focus::History if self.ackable().is_some_and(|(_, p)| !p.fragile) => {
+                    t.hint_mentions
+                }
                 Focus::History if self.index().is_some_and(|i| self.chats[i].unread > 0) => {
                     t.hint_unread
                 }
@@ -553,6 +556,7 @@ impl App {
             title,
         );
         f.render_widget(count.fg(pal().dim), total);
+        f.render_widget(self.attention(r.width.saturating_sub(2)), pad(row(r, 2), 1));
         if folder.rows.is_empty() {
             return center(f, r, t().no_chats);
         }
@@ -588,7 +592,14 @@ impl App {
             let top = pad(row(item, 0), 2);
             let [title, stamp] =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(top);
-            f.render_widget(chat.title.as_str().bold(), title);
+            let mut name = Vec::new();
+            if chat.mentioned() {
+                name.extend(["@".fg(pal().base).bg(pal().warning).bold(), " ".into()])
+            } else if chat.alert(&self.scopes) {
+                name.extend(["!".fg(pal().amber).bold(), " ".into()])
+            }
+            name.push(chat.title.as_str().bold());
+            f.render_widget(Line::from(name), title);
             f.render_widget(Line::from(time).right_aligned().fg(muted), stamp);
             if item.height < 2 {
                 continue;
@@ -641,6 +652,39 @@ impl App {
                 ]);
                 f.render_widget(Line::from(spans), preview)
             }
+        }
+    }
+
+    /// Counters over every loaded chat, whatever the folder: chats with unread mentions
+    /// and unread unmuted chats. Labels show when they fit in `width`.
+    fn attention(&self, width: u16) -> Line<'static> {
+        let mentions = self.chats.iter().filter(|c| c.mentioned()).count();
+        let alerts = (self.chats.iter())
+            .filter(|c| c.alert(&self.scopes))
+            .count();
+        let t = t();
+        let parts = [
+            (mentions, "@", t.mentions_label, pal().warning),
+            (alerts, "!", t.alerts_label, pal().amber),
+        ];
+        let line = |labels: bool| {
+            let mut spans = Vec::new();
+            for &(n, mark, label, color) in parts.iter().filter(|p| p.0 > 0) {
+                if !spans.is_empty() {
+                    spans.push(Span::raw(if labels { "  " } else { " " }))
+                }
+                spans.push(format!("{mark}{n}").fg(color).bold());
+                if labels {
+                    spans.push(format!(" {label}").fg(pal().dim))
+                }
+            }
+            Line::from(spans)
+        };
+        let full = line(true);
+        if full.width() <= usize::from(width) {
+            full
+        } else {
+            line(false)
         }
     }
 
@@ -729,6 +773,12 @@ impl App {
                     .bold()
                     .fg(if focused { pal().blue } else { pal().text }),
             ];
+        if chat.mentioned() {
+            title.extend([
+                "  ".into(),
+                format!("@{}", chat.mentions).fg(pal().warning).bold(),
+            ])
+        }
         if self.typing.contains_key(&chat.peer.id) {
             title.push(format!("  {}", t().typing).fg(pal().mint).italic())
         }
@@ -908,13 +958,20 @@ fn bubble(
     read_out: Option<i32>,
 ) -> (Paragraph<'_>, u16, u16) {
     let stamp = date(post.date, today, t().long_date);
-    let mut header = vec![
+    let mut header = Vec::new();
+    // Mentions and replies to the user stand out, unread ones the most.
+    if post.unread_mention {
+        header.extend(["@".fg(pal().base).bg(pal().warning).bold(), " ".into()])
+    } else if post.mentioned {
+        header.extend(["@".fg(pal().warning).bold(), " ".into()])
+    }
+    header.extend([
         post.sender
             .as_str()
             .bold()
             .fg(if post.out { pal().mint } else { pal().blue }),
         format!("  {stamp}").fg(pal().dim),
-    ];
+    ]);
     if let Some(mark) = ticks(post, read_out) {
         header.extend([" ".into(), mark])
     }
@@ -1049,6 +1106,9 @@ mod tests {
             reactions: Vec::new(),
             photo: None,
             preview: None,
+            mentioned: false,
+            unread_mention: false,
+            fragile: false,
         }
     }
 
@@ -1076,6 +1136,7 @@ mod tests {
                     marked: false,
                     archived: false,
                     muted: false,
+                    scoped: false,
                 },
                 peer: PeerRef {
                     id: PeerId::user(i as i64 + 1).unwrap(),
@@ -1089,6 +1150,10 @@ mod tests {
                 unread: if i == 1 { 12 } else { 0 },
                 last: Some(post(title, text)),
                 draft: Draft::default(),
+                mentions: 0,
+                mention_ids: Default::default(),
+                read_ids: Default::default(),
+                mentions_at: 0,
             })
         }
         app.folders = crate::folders::build(&app.chats, &[]);
@@ -1545,82 +1610,6 @@ mod tests {
         assert!(render(&mut app, 80, 24).contains("SEARCH"));
     }
 
-    #[tokio::test]
-    async fn reply_draft_cancel_send_and_context() {
-        use crate::{K, UNREPLY};
-        let client = test_client();
-        let mut app = fixture();
-        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
-            post.id = 4 - i as i32
-        }
-        app.selected = 2;
-        let key = app.normal_key(K::Char('К'));
-        app.key(&client, key).await.unwrap();
-        assert!(app.focus == Focus::Write);
-        let quote = "Анна: Поедем сегодня на набережную? Там открыл…";
-        assert_eq!(app.chats[0].draft.reply, Some((2, quote.into())));
-        app.key(&client, K::Char('Д')).await.unwrap();
-        let screen = render(&mut app, 80, 24);
-        assert!(screen.contains("↩ Ответ · Анна: Поедем") && screen.contains("Ctrl+X"));
-        app.key(&client, UNREPLY).await.unwrap();
-        assert_eq!(app.chats[0].draft.reply, None);
-        assert_eq!(app.chats[0].draft.text, "Д");
-        app.key(&client, K::Esc).await.unwrap();
-        app.key(&client, K::Char('R')).await.unwrap();
-        // Without a connection the send fails and keeps both the text and the target.
-        let sent =
-            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
-                .await;
-        assert!(!matches!(sent, Ok(Ok(()))));
-        assert_eq!(app.chats[0].draft.text, "Д");
-        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
-
-        app.focus = Focus::History;
-        app.selected = 0;
-        let posts = app.posts.as_mut().unwrap();
-        posts[0].reply = Some(Some(2));
-        posts[1].reply = Some(Some(99));
-        let screen = render(&mut app, 96, 30);
-        assert!(screen.contains("↩ Анна: Поедем") && screen.contains("↩ Ответ на сообщение"));
-    }
-
-    #[tokio::test]
-    async fn popup_editor_newlines_send_and_collapse() {
-        use crate::{EDITOR, K};
-        let client = test_client();
-        let mut app = fixture();
-        app.posts.as_mut().unwrap()[0].id = 7;
-        app.selected = 0;
-        app.key(&client, K::Char('R')).await.unwrap();
-        app.key(&client, EDITOR).await.unwrap();
-        for key in [K::Char('Д'), K::Char('а'), K::Enter, K::Char('н')] {
-            app.key(&client, key).await.unwrap();
-        }
-        assert_eq!(app.chats[0].draft.text, "Да\nн");
-        let screen = render(&mut app, 80, 24);
-        assert!(screen.contains("Редактор") && screen.contains("4/4096"));
-        assert!(screen.contains("↩ Ответ") && screen.contains("F2 отправить"));
-        // Without a connection F2 fails visibly and keeps the editor, text and target.
-        let sent =
-            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
-                .await;
-        assert!(!matches!(sent, Ok(Ok(()))));
-        assert!(app.editor && app.focus == Focus::Write);
-        assert_eq!(app.chats[0].draft.text, "Да\nн");
-        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
-        app.key(&client, K::Esc).await.unwrap();
-        assert!(!app.editor && app.focus == Focus::Write);
-        assert_eq!(app.chats[0].draft.text, "Да\nн");
-        assert!(render(&mut app, 80, 24).contains("Ctrl+E редактор"));
-        assert!(render(&mut app, 80, 24).contains("Ctrl+O фото"));
-        app.key(&client, EDITOR).await.unwrap();
-        app.key(&client, EDITOR).await.unwrap();
-        assert!(!app.editor);
-        app.key(&client, K::Esc).await.unwrap();
-        assert!(app.focus == Focus::History);
-        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
-    }
-
     /// Writes a `w`×`h` PNG into a fresh directory for one test.
     fn png(test: &str, w: u32, h: u32) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tgtui-{test}-{}", std::process::id()));
@@ -1747,6 +1736,82 @@ mod tests {
         app.key(&client, K::Char('i')).await.unwrap();
         assert!(app.path.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_draft_cancel_send_and_context() {
+        use crate::{K, UNREPLY};
+        let client = test_client();
+        let mut app = fixture();
+        for (i, post) in app.posts.as_mut().unwrap().iter_mut().enumerate() {
+            post.id = 4 - i as i32
+        }
+        app.selected = 2;
+        let key = app.normal_key(K::Char('К'));
+        app.key(&client, key).await.unwrap();
+        assert!(app.focus == Focus::Write);
+        let quote = "Анна: Поедем сегодня на набережную? Там открыл…";
+        assert_eq!(app.chats[0].draft.reply, Some((2, quote.into())));
+        app.key(&client, K::Char('Д')).await.unwrap();
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("↩ Ответ · Анна: Поедем") && screen.contains("Ctrl+X"));
+        app.key(&client, UNREPLY).await.unwrap();
+        assert_eq!(app.chats[0].draft.reply, None);
+        assert_eq!(app.chats[0].draft.text, "Д");
+        app.key(&client, K::Esc).await.unwrap();
+        app.key(&client, K::Char('R')).await.unwrap();
+        // Without a connection the send fails and keeps both the text and the target.
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
+                .await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert_eq!(app.chats[0].draft.text, "Д");
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(2));
+
+        app.focus = Focus::History;
+        app.selected = 0;
+        let posts = app.posts.as_mut().unwrap();
+        posts[0].reply = Some(Some(2));
+        posts[1].reply = Some(Some(99));
+        let screen = render(&mut app, 96, 30);
+        assert!(screen.contains("↩ Анна: Поедем") && screen.contains("↩ Ответ на сообщение"));
+    }
+
+    #[tokio::test]
+    async fn popup_editor_newlines_send_and_collapse() {
+        use crate::{EDITOR, K};
+        let client = test_client();
+        let mut app = fixture();
+        app.posts.as_mut().unwrap()[0].id = 7;
+        app.selected = 0;
+        app.key(&client, K::Char('R')).await.unwrap();
+        app.key(&client, EDITOR).await.unwrap();
+        for key in [K::Char('Д'), K::Char('а'), K::Enter, K::Char('н')] {
+            app.key(&client, key).await.unwrap();
+        }
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Редактор") && screen.contains("4/4096"));
+        assert!(screen.contains("↩ Ответ") && screen.contains("F2 отправить"));
+        // Without a connection F2 fails visibly and keeps the editor, text and target.
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.key(&client, K::F(2)))
+                .await;
+        assert!(!matches!(sent, Ok(Ok(()))));
+        assert!(app.editor && app.focus == Focus::Write);
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(!app.editor && app.focus == Focus::Write);
+        assert_eq!(app.chats[0].draft.text, "Да\nн");
+        assert!(render(&mut app, 80, 24).contains("Ctrl+E редактор"));
+        assert!(render(&mut app, 80, 24).contains("Ctrl+O фото"));
+        app.key(&client, EDITOR).await.unwrap();
+        app.key(&client, EDITOR).await.unwrap();
+        assert!(!app.editor);
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.focus == Focus::History);
+        assert_eq!(app.chats[0].draft.reply.as_ref().map(|r| r.0), Some(7));
     }
 
     #[tokio::test]
@@ -3085,5 +3150,576 @@ mod tests {
             .open(Focus::History, false, &app.chats, &app.folders);
         let screen = render(&mut app, 100, 24);
         assert!(screen.contains("Forward to") && screen.contains("Enter choose"));
+    }
+
+    fn mention(app: &App, chat: usize, id: i32) -> crate::Live {
+        let mut event = incoming(app, chat, id);
+        if let crate::Live::Message { post, .. } = &mut event {
+            post.mentioned = true;
+            post.unread_mention = true;
+        }
+        event
+    }
+
+    #[tokio::test]
+    async fn mention_flags_and_fragile_media() {
+        use crate::{fragile, mention};
+        use grammers_client::{
+            message::{InputMessage, Message},
+            tl::{enums, types},
+        };
+        let app = fixture();
+        let sent = |out| {
+            Message::from_raw_short_updates(
+                &test_client(),
+                types::UpdateShortSentMessage {
+                    out,
+                    id: 10,
+                    pts: 0,
+                    pts_count: 0,
+                    date: 0,
+                    media: None,
+                    entities: None,
+                    ttl_period: None,
+                },
+                InputMessage::new().text("@me"),
+                app.chats[1].peer,
+            )
+        };
+        let flags = |m: &mut Message, mentioned, unread| {
+            let enums::Message::Message(raw) = &mut m.raw else {
+                unreachable!()
+            };
+            raw.mentioned = mentioned;
+            raw.media_unread = unread;
+        };
+        let mut m = sent(false);
+        assert_eq!(mention(&m), (false, false));
+        flags(&mut m, true, true);
+        let post = Post::from(m.clone());
+        assert!(post.mentioned && post.unread_mention);
+        flags(&mut m, true, false);
+        assert_eq!(mention(&m), (true, false));
+        // Unplayed media alone is no mention, and own messages never are.
+        flags(&mut m, false, true);
+        assert_eq!(mention(&m), (false, false));
+        let mut own = sent(true);
+        flags(&mut own, true, true);
+        assert_eq!(mention(&own), (false, false));
+        // Voice and round messages and self-destructing media count as fragile.
+        let media = |voice, ttl, attributes| -> enums::Message {
+            let mut m = m.raw.clone();
+            let enums::Message::Message(raw) = &mut m else {
+                unreachable!()
+            };
+            let document = types::Document {
+                id: 1,
+                access_hash: 0,
+                file_reference: vec![],
+                date: 0,
+                mime_type: "audio/ogg".into(),
+                size: 1,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 1,
+                attributes,
+            };
+            raw.media = Some(
+                types::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice,
+                    document: Some(document.into()),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: ttl,
+                }
+                .into(),
+            );
+            m
+        };
+        let audio = |voice| -> enums::DocumentAttribute {
+            types::DocumentAttributeAudio {
+                voice,
+                duration: 3,
+                title: None,
+                performer: None,
+                waveform: None,
+            }
+            .into()
+        };
+        let video = |round_message| -> enums::DocumentAttribute {
+            types::DocumentAttributeVideo {
+                round_message,
+                supports_streaming: false,
+                nosound: false,
+                duration: 3.0,
+                w: 1,
+                h: 1,
+                preload_prefix_size: None,
+                video_start_ts: None,
+                video_codec: None,
+            }
+            .into()
+        };
+        let file: enums::DocumentAttribute = types::DocumentAttributeFilename {
+            file_name: "a.txt".into(),
+        }
+        .into();
+        assert!(!fragile(&m.raw));
+        assert!(fragile(&media(true, None, vec![])));
+        assert!(fragile(&media(false, None, vec![audio(true)])));
+        assert!(fragile(&media(false, None, vec![video(true)])));
+        assert!(fragile(&media(false, Some(10), vec![file.clone()])));
+        // Music, plain video and files are only read.
+        assert!(!fragile(&media(false, None, vec![audio(false)])));
+        assert!(!fragile(&media(false, None, vec![video(false)])));
+        assert!(!fragile(&media(false, None, vec![file])));
+        let mut photo = m.raw.clone();
+        if let enums::Message::Message(raw) = &mut photo {
+            raw.media = Some(
+                types::MessageMediaPhoto {
+                    spoiler: false,
+                    live_photo: false,
+                    photo: None,
+                    ttl_seconds: Some(5),
+                    video: None,
+                }
+                .into(),
+            )
+        }
+        assert!(fragile(&photo));
+        m.raw = photo;
+        assert!(Post::from(m).fragile);
+    }
+
+    #[test]
+    fn mentions_count_once_and_follow_reads() {
+        use crate::Live;
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        app.bell.enabled = true;
+        // Telegram's count for the group, without message ids.
+        app.chats[1].mentions = 2;
+        app.live(mention(&app, 1, 20), now);
+        assert_eq!(app.chats[1].mentions, 3);
+        // The bell keeps its rules: an unmuted chat rings as before.
+        assert!(app.bell.take(now));
+        // Copies, edits and plain messages add nothing.
+        app.live(mention(&app, 1, 20), now);
+        let mut edit = mention(&app, 1, 20);
+        if let Live::Message { edited, .. } = &mut edit {
+            *edited = true
+        }
+        app.live(edit, now);
+        app.live(incoming(&app, 1, 21), now);
+        assert_eq!(app.chats[1].mentions, 3);
+        // An own message is never a mention.
+        let mut own = mention(&app, 1, 22);
+        if let Live::Message { post, .. } = &mut own {
+            post.out = true;
+            post.unread_mention = false;
+        }
+        app.live(own, now);
+        assert_eq!(app.chats[1].mentions, 3);
+        // Reading the history leaves mentions: only their contents clear them.
+        let peer = app.chats[1].peer.id;
+        let read = Live::ReadInbox {
+            peer,
+            max_id: 22,
+            unread: 0,
+        };
+        app.live(read, now);
+        assert_eq!((app.chats[1].unread, app.chats[1].mentions), (0, 3));
+        // Read on another device: the known id drops once.
+        let contents = |ids: Vec<i32>| Live::Contents { channel: None, ids };
+        app.live(contents(vec![20]), now);
+        assert!(app.chats[1].mentions == 2 && !app.stale);
+        app.live(contents(vec![20]), now);
+        assert_eq!(app.chats[1].mentions, 2);
+        app.stale = false;
+        // Another channel's ids do not touch the group.
+        let channel = grammers_session::types::PeerId::channel(5);
+        app.live(
+            Live::Contents {
+                channel,
+                ids: vec![1, 2],
+            },
+            now,
+        );
+        assert_eq!(app.chats[1].mentions, 2);
+        // Unknown ids may be the seeded mentions, so the list reloads.
+        app.live(contents(vec![7]), now);
+        assert!(app.stale && app.chats[1].mentions == 2);
+        // A reload started before a live mention keeps the live count.
+        app.stale = false;
+        app.since = app.bumps;
+        app.live(mention(&app, 1, 30), now);
+        let mut chats = fixture().chats;
+        chats[1].mentions = 2;
+        app.set_chats(chats);
+        fn group(app: &App, peer: grammers_session::types::PeerId) -> &Chat {
+            app.chats.iter().find(|c| c.peer.id == peer).unwrap()
+        }
+        assert_eq!(group(&app, peer).mentions, 3);
+        assert!(group(&app, peer).mention_ids.contains(&30));
+        // A later snapshot wins, and one without mentions forgets the ids.
+        app.since = app.bumps;
+        let mut chats = fixture().chats;
+        chats[1].mentions = 1;
+        chats[1].top = 30;
+        app.set_chats(chats);
+        assert_eq!(group(&app, peer).mentions, 1);
+        app.since = app.bumps;
+        let mut chats = fixture().chats;
+        chats[1].top = 30;
+        app.set_chats(chats);
+        assert!(group(&app, peer).mentions == 0 && group(&app, peer).mention_ids.is_empty());
+        // A read after the snapshot started survives it.
+        let mut chats = fixture().chats;
+        chats[1].mentions = 4;
+        chats[1].top = 30;
+        app.since = app.bumps;
+        let i = app.find(peer).unwrap();
+        app.chats[i].mentions = 1;
+        app.chats[i].mention_ids.insert(31);
+        app.live(contents(vec![31]), now);
+        app.set_chats(chats);
+        assert_eq!(group(&app, peer).mentions, 0);
+        assert!(app.stale);
+    }
+
+    #[test]
+    fn mention_and_unmuted_markers_and_counters() {
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        // A muted chat still shows its mention, the unmuted unread group shows `!`.
+        app.chats[3].info.muted = true;
+        app.chats[3].unread = 1;
+        app.chats[3].mentions = 1;
+        app.rebuild_folders(None);
+        let screen = render(&mut app, 96, 30);
+        assert!(screen.contains("@ Книжный клуб"));
+        assert!(screen.contains("! Скалолазание"));
+        assert!(screen.contains("@1 упомин.  !1 с уведомл."));
+        // The counters cover every loaded chat, not just the current folder.
+        app.folder = app
+            .folders
+            .iter()
+            .position(|f| f.title == "Личные")
+            .unwrap();
+        let screen = render(&mut app, 96, 30);
+        assert!(!screen.contains("Скалолазание") && screen.contains("@1 упомин.  !1 с уведомл."));
+        // Narrow lists keep only the marks.
+        app.focus = Focus::Chats;
+        let narrow = render(&mut app, 24, 20);
+        assert!(narrow.contains("@1 !1") && !narrow.contains("упомин."));
+        // A group without its own setting follows the muted default for groups.
+        app.folder = 0;
+        app.scopes.chats = true;
+        app.chats[1].info.scoped = true;
+        let screen = render(&mut app, 96, 30);
+        assert!(!screen.contains("! Скалолазание") && !screen.contains("!1"));
+        assert!(screen.contains("@1 упомин."));
+        // Its own unmute beats the default.
+        app.chats[1].info.scoped = false;
+        assert!(render(&mut app, 96, 30).contains("! Скалолазание"));
+        // Nothing unread, no counters and no marks.
+        for chat in &mut app.chats {
+            chat.unread = 0;
+            chat.mentions = 0;
+        }
+        let screen = render(&mut app, 96, 30);
+        assert!(!screen.contains("@") && !screen.contains("  ! ") && !screen.contains("упомин."));
+        // English labels.
+        let _en = crate::i18n::scoped(crate::i18n::Lang::En);
+        app.chats[1].unread = 2;
+        app.chats[2].mentions = 3;
+        assert!(render(&mut app, 96, 30).contains("@1 mentions  !1 notifying"));
+    }
+
+    #[test]
+    fn history_highlights_mentions_and_acknowledgement() {
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        assert_eq!(app.index(), Some(0));
+        // Telegram counted one mention among messages the list already knew.
+        app.chats[0].top = 4;
+        app.chats[0].mentions = 1;
+        let marked = |id, unread| Post {
+            id,
+            mentioned: true,
+            unread_mention: unread,
+            ..post("Анна", "@вы посмотрите")
+        };
+        let batch = |posts| crate::Batch {
+            posts,
+            more: false,
+            emoji: Default::default(),
+        };
+        app.apply_history(batch(vec![
+            marked(4, true),
+            marked(3, true),
+            marked(2, false),
+            post("Анна", "Один"),
+        ]));
+        // Two marks seen in history raise the seeded count without counting it twice.
+        assert_eq!(app.chats[0].mentions, 2);
+        let screen = render(&mut app, 96, 30);
+        assert!(screen.contains("@ Анна Зорина"));
+        assert_eq!(screen.matches("@ Анна  ").count(), 3);
+        assert!(screen.contains("Анна Зорина  @2"));
+        assert!(screen.contains("m прочитать упоминание"));
+        // Unread marks have their own colors: two in history, one in the list.
+        let mut term = Terminal::new(TestBackend::new(96, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let chips = |bg| {
+            (cells.iter())
+                .filter(|c| c.symbol() == "@" && c.bg == bg)
+                .count()
+        };
+        assert_eq!(chips(pal().warning), 3);
+        // A later poll sees one read elsewhere.
+        app.apply_history(batch(vec![marked(4, true), marked(3, false)]));
+        assert_eq!(app.chats[0].mentions, 1);
+        // The poll after a live read finds the open chat's post already cleared.
+        assert!(app.live(
+            crate::Live::Contents {
+                channel: None,
+                ids: vec![4]
+            },
+            now
+        ));
+        assert!(app.chats[0].mentions == 0 && !app.posts.as_ref().unwrap()[0].unread_mention);
+        // An acknowledgement clears only its own message and renews the poll.
+        app.posts.as_mut().unwrap()[0].unread_mention = true;
+        app.posts.as_mut().unwrap()[1].unread_mention = true;
+        app.chats[0].mention_ids.extend([4, 3]);
+        app.chats[0].mentions = 2;
+        let peer = app.chats[0].peer.id;
+        app.acked(peer, 4, Ok(())).unwrap();
+        assert!(app.repoll && !app.stale && app.chats[0].mentions == 1);
+        let posts = app.posts.as_ref().unwrap();
+        assert!(!posts[0].unread_mention && posts[1].unread_mention);
+        assert_eq!(app.status, t().mention_done);
+        // Read history stays as it was.
+        assert_eq!((app.chats[0].unread, app.chats[0].read_until), (0, 0));
+        // A failure or timeout keeps the mark, but the request may have gone through.
+        app.repoll = false;
+        let failed = app.acked(peer, 3, Err("timeout".into())).unwrap_err();
+        assert!(failed.to_string().starts_with(t().mention_failed));
+        assert!(app.repoll && app.stale && app.chats[0].mentions == 1);
+        assert!(app.posts.as_ref().unwrap()[1].unread_mention);
+        // A mention only Telegram's count knew about asks for a reload.
+        app.stale = false;
+        app.acked(peer, 9, Ok(())).unwrap();
+        assert!(app.stale && app.chats[0].mentions == 1);
+        // A live copy delivered after the acknowledgement, or an older poll, keeps it read.
+        app.live(mention(&app, 0, 9), now);
+        assert_eq!((app.chats[0].mentions, app.chats[0].top), (1, 9));
+        app.apply_history(batch(vec![marked(9, true), marked(4, true)]));
+        assert_eq!(app.chats[0].mentions, 1);
+        // A genuinely new mention still counts.
+        app.live(mention(&app, 0, 10), now);
+        assert_eq!(app.chats[0].mentions, 2);
+    }
+
+    #[tokio::test]
+    async fn mention_key_reads_only_the_selected_mention() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        assert_eq!(app.normal_key(K::Char('ь')), K::Char('m'));
+        // A chat with mentions elsewhere: the selected message has none, so nothing is sent.
+        app.chats[0].mentions = 3;
+        app.key(&client, K::Char('m')).await.unwrap();
+        assert_eq!(app.status, t().no_mention);
+        assert!(app.focus == Focus::History && app.chats[0].mentions == 3);
+        // Voice, round and self-destructing messages stay unread.
+        let post = &mut app.posts.as_mut().unwrap()[0];
+        post.mentioned = true;
+        post.unread_mention = true;
+        post.fragile = true;
+        app.status.clear();
+        assert!(!render(&mut app, 96, 30).contains("m прочитать упоминание"));
+        app.key(&client, K::Char('m')).await.unwrap();
+        assert_eq!(app.status, t().mention_fragile);
+        assert!(app.posts.as_ref().unwrap()[0].unread_mention);
+        app.posts.as_mut().unwrap()[0].fragile = false;
+        app.status.clear();
+        assert!(render(&mut app, 96, 30).contains("m прочитать упоминание"));
+        // Without an open chat the key does nothing.
+        app.folders[0].rows.clear();
+        assert_eq!(app.index(), None);
+        app.key(&client, K::Char('m')).await.unwrap();
+        assert_eq!(app.status, t().no_mention);
+    }
+
+    #[test]
+    fn snapshot_count_survives_plain_live_messages() {
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        let peer = app.chats[1].peer.id;
+        fn group(app: &App, peer: grammers_session::types::PeerId) -> &Chat {
+            app.chats.iter().find(|c| c.peer.id == peer).unwrap()
+        }
+        // An outdated count and ids the reload is about to correct.
+        app.chats[1].mentions = 5;
+        app.chats[1].mention_ids.extend([2, 3, 4]);
+        app.chats[1].top = 4;
+        app.since = app.bumps;
+        // Plain live messages put the chat ahead of the snapshot.
+        app.live(incoming(&app, 1, 40), now);
+        let mut chats = fixture().chats;
+        chats[1].mentions = 1;
+        chats[1].top = 20;
+        app.set_chats(chats);
+        // The authoritative count wins; ids beyond it are no longer trusted.
+        let chat = group(&app, peer);
+        assert_eq!((chat.mentions, chat.top), (1, 40));
+        assert!(chat.mention_ids.is_empty() && app.stale);
+        // A live mention newer than the snapshot adds to its count.
+        app.stale = false;
+        app.since = app.bumps;
+        let i = app.find(peer).unwrap();
+        app.chats[i].mention_ids.insert(15);
+        app.live(mention(&app, i, 41), now);
+        let mut chats = fixture().chats;
+        chats[1].mentions = 1;
+        chats[1].top = 20;
+        app.set_chats(chats);
+        let chat = group(&app, peer);
+        assert_eq!(chat.mentions, 2);
+        assert_eq!(chat.mention_ids, [15, 41].into());
+        // Known ids within a lower count are dropped together.
+        app.since = app.bumps;
+        let mut chats = fixture().chats;
+        chats[1].mentions = 0;
+        chats[1].top = 41;
+        app.set_chats(chats);
+        let chat = group(&app, peer);
+        assert!(chat.mentions == 0 && chat.mention_ids.is_empty());
+        // A live mention from before the snapshot started, missing from it, was deleted:
+        // it goes even when the snapshot still counts other mentions.
+        app.since = app.bumps;
+        let i = app.find(peer).unwrap();
+        app.live(mention(&app, i, 50), now);
+        app.since = app.bumps;
+        let mut chats = fixture().chats;
+        chats[1].mentions = 2;
+        chats[1].top = 45;
+        app.set_chats(chats);
+        let chat = group(&app, peer);
+        assert_eq!((chat.mentions, chat.top), (2, 45));
+        assert!(chat.mention_ids.is_empty());
+    }
+
+    #[test]
+    fn notify_settings_follow_live_updates() {
+        use crate::{Live, folders::Scope};
+        use grammers_client::tl::{enums, types};
+        let now = tokio::time::Instant::now();
+        let settings = |mute_until| -> enums::PeerNotifySettings {
+            types::PeerNotifySettings {
+                show_previews: None,
+                silent: None,
+                mute_until,
+                ios_sound: None,
+                android_sound: None,
+                other_sound: None,
+                stories_muted: None,
+                stories_hide_sender: None,
+                stories_ios_sound: None,
+                stories_android_sound: None,
+                stories_other_sound: None,
+            }
+            .into()
+        };
+        let forever = Some(i32::MAX);
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        assert!(render(&mut app, 96, 30).contains("! Скалолазание"));
+        // The group mutes itself on another device.
+        let peer = app.chats[1].peer.id;
+        app.live(
+            Live::Notify {
+                peer,
+                settings: settings(forever),
+            },
+            now,
+        );
+        assert!(app.chats[1].info.muted && !app.chats[1].info.scoped && app.dirty);
+        assert!(!render(&mut app, 96, 30).contains("! Скалолазание"));
+        // Back to the default of its scope, which then mutes all groups.
+        app.live(
+            Live::Notify {
+                peer,
+                settings: settings(None),
+            },
+            now,
+        );
+        assert!(!app.chats[1].info.muted && app.chats[1].info.scoped);
+        assert!(render(&mut app, 96, 30).contains("! Скалолазание"));
+        app.live(
+            Live::NotifyScope {
+                scope: Scope::Chats,
+                settings: settings(forever),
+            },
+            now,
+        );
+        assert!(app.scopes.chats && !app.scopes.users);
+        assert!(!render(&mut app, 96, 30).contains("! Скалолазание"));
+        app.live(
+            Live::NotifyScope {
+                scope: Scope::Chats,
+                settings: settings(Some(0)),
+            },
+            now,
+        );
+        assert!(!app.scopes.chats);
+        // Unknown chats are ignored, but a reload in flight is followed by another.
+        let stranger = grammers_session::types::PeerId::user(99).unwrap();
+        app.live(
+            Live::Notify {
+                peer: stranger,
+                settings: settings(forever),
+            },
+            now,
+        );
+        assert!(!app.stale);
+        // The updates themselves map to these events.
+        let raw = |peer| {
+            crate::Live::from_update(grammers_client::update::Update::Raw(
+                grammers_client::update::Raw {
+                    raw: types::UpdateNotifySettings {
+                        peer,
+                        notify_settings: settings(forever),
+                    }
+                    .into(),
+                    state: grammers_session::updates::State {
+                        date: 0,
+                        seq: 0,
+                        message_box: None,
+                    },
+                },
+            ))
+        };
+        let scope = raw(enums::NotifyPeer::NotifyBroadcasts);
+        assert!(matches!(
+            scope,
+            Some(Live::NotifyScope {
+                scope: Scope::Broadcasts,
+                ..
+            })
+        ));
+        let one = raw(types::NotifyPeer {
+            peer: types::PeerUser { user_id: 1 }.into(),
+        }
+        .into());
+        assert!(matches!(one, Some(Live::Notify { peer: p, .. }) if p == app.chats[0].peer.id));
     }
 }

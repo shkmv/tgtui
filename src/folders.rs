@@ -14,7 +14,10 @@ pub enum Kind {
 pub struct Info {
     pub kind: Kind,
     pub archived: bool,
+    /// Muted by the chat's own notification settings. The bell and folder filters use only this.
     pub muted: bool,
+    /// The chat has no own mute setting and follows the default of its notification scope.
+    pub scoped: bool,
     pub marked: bool,
     pub pinned: bool,
     pub saved: bool,
@@ -42,14 +45,52 @@ impl Info {
                 Peer::Channel(_) => Kind::Channel,
             },
             saved: matches!(peer,Peer::User(u) if u.is_self()),
-            muted: settings
-                .mute_until
-                .is_some_and(|t| i64::from(t) > jiff::Timestamp::now().as_second()),
+            muted: muted(notify),
+            scoped: settings.mute_until.is_none(),
             archived,
             marked,
             pinned,
         })
     }
+    /// Takes the chat's own notification settings, as changed live.
+    pub fn notify(&mut self, settings: &tl::enums::PeerNotifySettings) {
+        let tl::enums::PeerNotifySettings::Settings(s) = settings;
+        self.muted = muted(settings);
+        self.scoped = s.mute_until.is_none();
+    }
+}
+
+/// Whether each notification scope is muted by default, from the account settings.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scopes {
+    pub users: bool,
+    pub chats: bool,
+    pub broadcasts: bool,
+}
+
+/// A notification scope: private chats and bots, groups, or channels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    Users,
+    Chats,
+    Broadcasts,
+}
+
+impl Scopes {
+    pub fn set(&mut self, scope: Scope, muted: bool) {
+        *match scope {
+            Scope::Users => &mut self.users,
+            Scope::Chats => &mut self.chats,
+            Scope::Broadcasts => &mut self.broadcasts,
+        } = muted
+    }
+}
+
+/// Settings mute while `mute_until` lies in the future.
+pub fn muted(settings: &tl::enums::PeerNotifySettings) -> bool {
+    let tl::enums::PeerNotifySettings::Settings(s) = settings;
+    s.mute_until
+        .is_some_and(|t| i64::from(t) > jiff::Timestamp::now().as_second())
 }
 
 pub struct Folder {
@@ -87,6 +128,24 @@ fn matches_filter(c: &Chat, f: &tl::types::DialogFilter) -> bool {
 impl Chat {
     pub fn unread(&self) -> bool {
         self.unread > 0 || self.info.marked
+    }
+    /// Muted by its own settings or, without them, by the default of its scope.
+    pub fn quiet(&self, scopes: &Scopes) -> bool {
+        self.info.muted
+            || self.info.scoped
+                && match self.info.kind {
+                    Kind::Contact | Kind::Private | Kind::Bot => scopes.users,
+                    Kind::Group => scopes.chats,
+                    Kind::Channel => scopes.broadcasts,
+                }
+    }
+    /// Unread mentions or replies to the user, shown as `@` even in muted chats.
+    pub fn mentioned(&self) -> bool {
+        self.mentions > 0
+    }
+    /// Unread and not muted, shown as `!`.
+    pub fn alert(&self, scopes: &Scopes) -> bool {
+        self.unread() && !self.quiet(scopes)
     }
     /// One-to-one chat where Telegram reports read receipts and typing.
     pub fn private(&self) -> bool {

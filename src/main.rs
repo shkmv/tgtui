@@ -268,6 +268,47 @@ struct Post {
     source: String,
     photo: Option<Media>,
     preview: Option<image::DynamicImage>,
+    /// Incoming message that mentions the user or replies to them.
+    mentioned: bool,
+    /// The mention is still unread in Telegram.
+    unread_mention: bool,
+    /// Reading the contents would also play it or start its self-destruct timer.
+    fragile: bool,
+}
+
+/// Mention flags of an incoming message: mentioned, and the mention still unread.
+fn mention(m: &Message) -> (bool, bool) {
+    let (mentioned, unread) = match &m.raw {
+        tl::enums::Message::Message(r) => (r.mentioned, r.media_unread),
+        tl::enums::Message::Service(r) => (r.mentioned, r.media_unread),
+        tl::enums::Message::Empty(_) => (false, false),
+    };
+    let mentioned = mentioned && !m.outgoing();
+    (mentioned, mentioned && unread)
+}
+
+/// Voice and round messages, whose unread state is also their unplayed state, and
+/// self-destructing media, whose timer starts once read.
+fn fragile(m: &tl::enums::Message) -> bool {
+    use tl::enums::{Document, DocumentAttribute as A, MessageMedia};
+    let tl::enums::Message::Message(m) = m else {
+        return false;
+    };
+    match &m.media {
+        Some(MessageMedia::Photo(p)) => p.ttl_seconds.is_some(),
+        Some(MessageMedia::Document(d)) => {
+            d.voice
+                || d.round
+                || d.ttl_seconds.is_some()
+                || matches!(&d.document, Some(Document::Document(doc))
+                if doc.attributes.iter().any(|a| match a {
+                    A::Audio(a) => a.voice,
+                    A::Video(v) => v.round_message,
+                    _ => false,
+                }))
+        }
+        _ => false,
+    }
 }
 
 impl From<Message> for Post {
@@ -291,7 +332,11 @@ impl From<Message> for Post {
             text.push('\n');
         }
         text.extend(m.text().chars().filter(printable));
+        let (mentioned, unread_mention) = mention(&m);
         Self {
+            mentioned,
+            unread_mention,
+            fragile: fragile(&m.raw),
             id: m.id(),
             reply: reply_target(&m),
             sender: if m.outgoing() {
@@ -475,6 +520,15 @@ struct Chat {
     top: i32,
     last: Option<Post>,
     draft: Draft,
+    /// Unread mentions and replies to the user: Telegram's count plus live ones.
+    mentions: i32,
+    /// Ids known to be unread mentions, so a copy is counted once and a read can find it.
+    mention_ids: HashSet<i32>,
+    /// Mentions read during this session, so a late live copy or an older poll
+    /// cannot bring them back.
+    read_ids: HashSet<i32>,
+    /// `bumps` when mentions were last read here or elsewhere.
+    mentions_at: u64,
 }
 impl Chat {
     fn from_dialog(d: Dialog) -> Option<Self> {
@@ -482,14 +536,15 @@ impl Chat {
         let info = folders::Info::new(d.peer(), &d.raw)?;
         let peer = d.peer_ref();
         let last = d.last_message.map(Post::from);
-        let (unread, read_until, read_out, top) = match &d.raw {
+        let (unread, read_until, read_out, top, mentions) = match &d.raw {
             tl::enums::Dialog::Dialog(d) => (
                 d.unread_count,
                 d.read_inbox_max_id,
                 d.read_outbox_max_id,
                 d.top_message,
+                d.unread_mentions_count.max(0),
             ),
-            _ => (0, 0, 0, last.as_ref().map_or(0, |p| p.id)),
+            _ => (0, 0, 0, last.as_ref().map_or(0, |p| p.id), 0),
         };
         Some(Self {
             info,
@@ -506,11 +561,21 @@ impl Chat {
             top,
             last,
             draft: Draft::default(),
+            mentions,
+            mention_ids: HashSet::new(),
+            read_ids: HashSet::new(),
+            mentions_at: 0,
         })
     }
     /// Keeps what live sync learned after the dialog snapshot `self` was taken. Returns true
     /// when a live message is newer than the snapshot, which then may have missed other changes.
     fn keep_live(&mut self, old: Chat, since: u64) -> bool {
+        // Mentions newer than the snapshot's top, which its count cannot include.
+        let top = self.top;
+        let (mut newer, known): (HashSet<i32>, HashSet<i32>) =
+            old.mention_ids.into_iter().partition(|&id| id > top);
+        // Counted in `old.mentions` either way, whether still newer or since deleted.
+        let beyond = newer.len() as i32;
         self.draft = old.draft;
         self.read_out = self.read_out.max(old.read_out);
         if old.bumped > since {
@@ -521,12 +586,66 @@ impl Chat {
         if ahead {
             self.top = old.top;
             self.last = old.last;
+        } else {
+            // Ids beyond a snapshot taken after them were deleted meanwhile.
+            newer.clear()
         }
         if old.read_until > self.read_until || ahead && old.read_until == self.read_until {
             self.read_until = old.read_until;
             self.unread = old.unread;
         }
-        ahead
+        // The snapshot's count is authoritative up to its top. A read after the snapshot
+        // started may postdate it, so the lower count wins until another reload settles it.
+        let read = old.mentions_at > since;
+        let mut base = self.mentions;
+        if read {
+            base = base.min(old.mentions - beyond).max(0);
+            self.mentions_at = old.mentions_at;
+        }
+        // Known ids beyond the authoritative count may have been read: none of them is
+        // trusted then, and history brings the unread ones back.
+        if known.len() as i32 <= base {
+            self.mention_ids = known
+        }
+        self.mentions = base + newer.len() as i32;
+        self.mention_ids.extend(newer);
+        self.read_ids = old.read_ids;
+        ahead || read
+    }
+    /// Counts a new unread mention once per message id.
+    fn mention_arrived(&mut self, id: i32) {
+        if !self.read_ids.contains(&id) && self.mention_ids.insert(id) {
+            self.mentions += 1
+        }
+    }
+    /// Takes the current mention state of an already known message, as seen in history
+    /// or an edit. Telegram's count names no ids, so a newly seen unread mention only
+    /// raises the count to the number of known ids. Returns true when a mention was read.
+    fn mention_state(&mut self, id: i32, unread: bool) -> bool {
+        if unread {
+            if !self.read_ids.contains(&id) && self.mention_ids.insert(id) {
+                self.mentions = self.mentions.max(self.mention_ids.len() as i32)
+            }
+            false
+        } else if self.mention_ids.remove(&id) {
+            self.read_ids.insert(id);
+            self.mentions = (self.mentions - 1).max(0);
+            true
+        } else {
+            false
+        }
+    }
+    /// Drops known mentions among `ids`. Returns how many were dropped.
+    fn mentions_read(&mut self, ids: &[i32]) -> usize {
+        let before = self.mention_ids.len();
+        for id in ids {
+            if self.mention_ids.remove(id) {
+                self.read_ids.insert(*id);
+            }
+        }
+        let dropped = before - self.mention_ids.len();
+        self.mentions = (self.mentions - dropped as i32).max(0);
+        dropped
     }
 }
 
@@ -691,9 +810,25 @@ enum Live {
         peer: PeerId,
         max_id: i32,
     },
+    /// Message contents read: mentions seen or media played, on any device. Ids outside
+    /// channels are unique per account, so those updates name no chat.
+    Contents {
+        channel: Option<PeerId>,
+        ids: Vec<i32>,
+    },
     Typing {
         peer: PeerId,
         active: bool,
+    },
+    /// Notification settings of one chat changed on any device.
+    Notify {
+        peer: PeerId,
+        settings: tl::enums::PeerNotifySettings,
+    },
+    /// The default notification settings of a whole scope changed.
+    NotifyScope {
+        scope: folders::Scope,
+        settings: tl::enums::PeerNotifySettings,
     },
     Lost(String),
     /// The first update after `Lost`.
@@ -730,6 +865,33 @@ impl Live {
                     peer: u.peer.into(),
                     max_id: u.max_id,
                 },
+                Raw::ReadMessagesContents(u) => Self::Contents {
+                    channel: None,
+                    ids: u.messages,
+                },
+                Raw::ChannelReadMessagesContents(u) => Self::Contents {
+                    channel: Some(PeerId::channel(u.channel_id)?),
+                    ids: u.messages,
+                },
+                Raw::NotifySettings(u) => {
+                    use folders::Scope;
+                    use tl::enums::NotifyPeer as N;
+                    let settings = u.notify_settings;
+                    let scope = match u.peer {
+                        N::Peer(p) => {
+                            return Some(Self::Notify {
+                                peer: p.peer.into(),
+                                settings,
+                            });
+                        }
+                        N::NotifyUsers => Scope::Users,
+                        N::NotifyChats => Scope::Chats,
+                        N::NotifyBroadcasts => Scope::Broadcasts,
+                        // Topics have no marks of their own.
+                        _ => return None,
+                    };
+                    Self::NotifyScope { scope, settings }
+                }
                 Raw::UserTyping(u) if u.top_msg_id.is_none() => Self::Typing {
                     peer: PeerId::user(u.user_id)?,
                     active: match u.action {
@@ -778,6 +940,27 @@ fn listen(client: Client, updates: mpsc::Receiver<UpdatesLike>) -> mpsc::Unbound
         }
     });
     rx
+}
+
+/// The default notification settings of each scope, or None when any failed to load.
+async fn scopes(client: &Client) -> Option<folders::Scopes> {
+    use tl::enums::InputNotifyPeer as Scope;
+    let scope = |peer| async move {
+        (client.invoke(&tl::functions::account::GetNotifySettings { peer })).await
+    };
+    let all = async {
+        tokio::join!(
+            scope(Scope::InputNotifyUsers),
+            scope(Scope::InputNotifyChats),
+            scope(Scope::InputNotifyBroadcasts)
+        )
+    };
+    let (users, chats, broadcasts) = timeout(Duration::from_secs(4), all).await.ok()?;
+    Some(folders::Scopes {
+        users: folders::muted(&users.ok()?),
+        chats: folders::muted(&chats.ok()?),
+        broadcasts: folders::muted(&broadcasts.ok()?),
+    })
 }
 
 async fn rest_of_dialogs(
@@ -906,6 +1089,24 @@ async fn history(
     })
 }
 
+/// Marks the contents of message `id` read, which clears its mention. The chat's read
+/// boundary stays where it is.
+async fn read_contents(client: &Client, peer: PeerRef, id: i32) -> Result<()> {
+    let request = async {
+        if peer.id.kind() == PeerKind::Channel {
+            let request = tl::functions::channels::ReadMessageContents {
+                channel: peer.into(),
+                id: vec![id],
+            };
+            client.invoke(&request).await.map(drop)
+        } else {
+            let request = tl::functions::messages::ReadMessageContents { id: vec![id] };
+            client.invoke(&request).await.map(drop)
+        }
+    };
+    Ok(timeout(Duration::from_secs(10), request).await??)
+}
+
 /// The terminal bell for live incoming messages.
 #[derive(Default)]
 struct Bell {
@@ -966,6 +1167,10 @@ struct App {
     dirty: bool,
     bumps: u64,
     lookup: HashMap<PeerId, usize>,
+    /// Default mute of each notification scope, for `!` only; the bell ignores it.
+    scopes: folders::Scopes,
+    /// Reloads the scope defaults along with a background resync.
+    scoping: Option<tokio::task::JoinHandle<Option<folders::Scopes>>>,
     /// Private chats with a typing peer and the moment the status expires.
     typing: HashMap<PeerId, Instant>,
     first: usize,
@@ -1043,10 +1248,15 @@ impl App {
                         !post.out && !silent && !chat.info.muted && post.id > chat.read_until;
                     // `arrived` is false for a copy already seen live, by a poll or a send.
                     self.bell.pending |= self.arrived(i, *post) && ring;
-                } else if let Some(last) = &mut self.chats[i].last
-                    && last.id == post.id
-                {
-                    *last = *post
+                } else {
+                    if !post.out {
+                        self.mention_state(i, post.id, post.unread_mention)
+                    }
+                    if let Some(last) = &mut self.chats[i].last
+                        && last.id == post.id
+                    {
+                        *last = *post
+                    }
                 }
                 open == Some(peer)
             }
@@ -1072,6 +1282,51 @@ impl App {
                     let chat = &mut self.chats[i];
                     chat.read_out = chat.read_out.max(max_id)
                 }
+                false
+            }
+            Live::Contents { channel, ids } => {
+                let here = |peer: PeerId| match channel {
+                    Some(channel) => peer == channel,
+                    None => peer.kind() != PeerKind::Channel,
+                };
+                let (mut found, mut unknown) = (0, false);
+                for chat in self.chats.iter_mut().filter(|c| here(c.peer.id)) {
+                    let dropped = chat.mentions_read(&ids);
+                    if dropped > 0 {
+                        self.bumps += 1;
+                        chat.mentions_at = self.bumps;
+                    }
+                    found += dropped;
+                    unknown |= chat.mentions > chat.mention_ids.len() as i32;
+                }
+                // The ids may be mentions only Telegram's count knew about, or played media.
+                // A reload settles the count.
+                self.stale |= found < ids.len() && unknown;
+                let open = open.filter(|&peer| here(peer));
+                for post in self.posts.iter_mut().flatten().filter(|_| open.is_some()) {
+                    if ids.contains(&post.id) {
+                        post.unread_mention = false
+                    }
+                }
+                open.is_some()
+            }
+            Live::Notify { peer, settings } => {
+                if let Some(i) = self.find(peer) {
+                    self.chats[i].info.notify(&settings);
+                    // Folders may exclude muted chats.
+                    self.dirty = true;
+                }
+                // A reload in flight may hold the old settings: the next one settles them.
+                self.stale |= self.more.is_some();
+                false
+            }
+            Live::NotifyScope { scope, settings } => {
+                self.scopes.set(scope, folders::muted(&settings));
+                // A fetch in flight may hold the old defaults and is dropped.
+                if let Some(job) = self.scoping.take() {
+                    job.abort()
+                }
+                self.dirty = true;
                 false
             }
             Live::Typing { peer, active: true } => {
@@ -1104,6 +1359,9 @@ impl App {
             if post.id > chat.read_until {
                 chat.unread += 1
             }
+            if post.unread_mention {
+                chat.mention_arrived(post.id)
+            }
         }
         chat.top = post.id;
         chat.last = Some(post);
@@ -1111,6 +1369,51 @@ impl App {
         chat.bumped = self.bumps;
         self.dirty = true;
         true
+    }
+    /// Applies the current mention state of message `id` in chat `i`.
+    fn mention_state(&mut self, i: usize, id: i32, unread: bool) {
+        let chat = &mut self.chats[i];
+        if chat.mention_state(id, unread) {
+            self.bumps += 1;
+            chat.mentions_at = self.bumps;
+        }
+    }
+    /// Applies the answer to the acknowledgement of the mention in message `id`.
+    fn acked(&mut self, peer: PeerId, id: i32, result: Result<()>) -> Result<()> {
+        // A poll started before would bring the mark back, and a failed request may still
+        // have reached Telegram.
+        self.repoll = true;
+        if let Err(e) = result {
+            self.stale = true;
+            return Err(format!("{} · {e}", t().mention_failed).into());
+        }
+        let open = self.index().is_some_and(|i| self.chats[i].peer.id == peer);
+        if let Some(i) = self.find(peer) {
+            let chat = &mut self.chats[i];
+            if chat.mentions_read(&[id]) == 0 {
+                // Only Telegram's count knew it, so a reload settles the count.
+                chat.read_ids.insert(id);
+                self.stale = true;
+            }
+            self.bumps += 1;
+            chat.mentions_at = self.bumps;
+        }
+        for post in self
+            .posts
+            .iter_mut()
+            .flatten()
+            .filter(|p| open && p.id == id)
+        {
+            post.unread_mention = false
+        }
+        self.status = t().mention_done.into();
+        Ok(())
+    }
+    /// The selected message holds an unread mention that `m` may acknowledge.
+    fn ackable(&self) -> Option<(PeerRef, &Post)> {
+        let peer = self.chats[self.index()?].peer;
+        let post = self.posts.as_ref()?.get(self.selected)?;
+        Some((peer, post)).filter(|(_, p)| p.unread_mention && p.id > 0)
     }
     /// Drops expired typing statuses. Returns true when the screen changed.
     fn expire_typing(&mut self, now: Instant) -> bool {
@@ -1175,6 +1478,10 @@ impl App {
             if let Some(post) = batch.posts.first() {
                 self.chats[i].last = Some(post.clone());
             }
+        }
+        // History shows Telegram's current mention marks, including ones read elsewhere.
+        for post in batch.posts.iter().filter(|p| !p.out) {
+            self.mention_state(i, post.id, post.unread_mention);
         }
         let chat = &mut self.chats[i];
         if self.load == Load::Open {
@@ -1454,16 +1761,22 @@ impl App {
                 break;
             }
         }
-        match timeout(
-            Duration::from_secs(4),
-            client.invoke(&tl::functions::messages::GetDialogFilters {}),
-        )
-        .await
-        {
+        let (filters, scopes) = tokio::join!(
+            timeout(
+                Duration::from_secs(4),
+                client.invoke(&tl::functions::messages::GetDialogFilters {})
+            ),
+            scopes(client),
+        );
+        match filters {
             Ok(Ok(tl::enums::messages::DialogFilters::Filters(data))) => {
                 self.filters = data.filters
             }
             _ => self.status = t().folders_unavailable.into(),
+        }
+        // Without the defaults `!` keeps the last known ones, at first unmuted.
+        if let Some(scopes) = scopes {
+            self.scopes = scopes
         }
         if let Some(job) = self.more.take() {
             job.abort()
@@ -1504,6 +1817,12 @@ impl App {
             client.iter_dialogs(),
             HashSet::new(),
         )));
+        // Scope changes missed with the stream come back too.
+        if let Some(job) = self.scoping.take() {
+            job.abort()
+        }
+        let client = client.clone();
+        self.scoping = Some(tokio::spawn(async move { scopes(&client).await }));
     }
     fn switch_folder(&mut self, index: usize) {
         self.folder = index;
@@ -1554,6 +1873,7 @@ impl App {
             K::Char('А') => K::Char('F'),
             K::Char('у') => K::Char('e'),
             K::Char('н') => K::Char('y'),
+            K::Char('ь') => K::Char('m'),
             K::Char('й') => K::Char('q'),
             _ => key,
         }
@@ -1787,6 +2107,15 @@ impl App {
                         }
                     }
                 }
+                K::Char('m') => match self.ackable() {
+                    None => self.status = t().no_mention.into(),
+                    Some((_, post)) if post.fragile => self.status = t().mention_fragile.into(),
+                    Some((peer, post)) => {
+                        let id = post.id;
+                        let result = read_contents(client, peer, id).await;
+                        self.acked(peer.id, id, result)?
+                    }
+                },
                 K::Char('r') | K::F(5) => self.jump(Load::Latest),
                 K::End if self.load != Load::Latest => self.jump(Load::Latest),
                 K::Char('u' | 'г') => {
@@ -1973,6 +2302,13 @@ impl App {
                     }
                     continue 'draw;
                 }
+                if self.scoping.as_ref().is_some_and(|job| job.is_finished()) {
+                    if let Ok(Some(scopes)) = self.scoping.take().unwrap().await {
+                        self.scopes = scopes;
+                        self.dirty = true;
+                    }
+                    continue 'draw;
+                }
                 if self.more.as_ref().is_some_and(|job| job.is_finished()) {
                     let replace = std::mem::take(&mut self.replace);
                     let silent = std::mem::take(&mut self.silent);
@@ -2114,6 +2450,11 @@ impl App {
                     t().refreshing
                 } else if self.react.is_some() && key == K::Enter {
                     t().sending_reaction
+                } else if self.focus == Focus::History
+                    && key == K::Char('m')
+                    && self.ackable().is_some_and(|(_, p)| !p.fragile)
+                {
+                    t().reading_mention
                 } else if self.focus == Focus::History
                     && key == K::Enter
                     && self
