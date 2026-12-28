@@ -1,12 +1,12 @@
 #!/bin/sh
-# Устанавливает tgtui из этого каталога через cargo install или удаляет его.
-# Файлы настроек оболочки не меняются.
-# -ef есть в dash, bash, zsh и busybox sh, хотя POSIX его не требует.
+# Installs tgtui from this directory with cargo install, or removes it.
+# Shell configuration files are not changed.
+# -ef works in dash, bash, zsh and busybox sh, though POSIX does not require it.
 # shellcheck disable=SC3013
 set -euf
 
 usage() {
-	echo "Использование: ./install.sh [--uninstall]"
+	echo "Usage: ./install.sh [--uninstall]"
 }
 
 if [ "$#" -gt 1 ]; then
@@ -27,11 +27,11 @@ case ${1-} in
 esac
 
 if ! command -v cargo >/dev/null 2>&1; then
-	echo "cargo не найден. Установите Rust: https://rustup.rs" >&2
+	echo "cargo not found. Install Rust: https://rustup.rs" >&2
 	exit 1
 fi
 
-# Корень задаётся явно, поэтому install.root из настроек Cargo не учитывается.
+# The root is passed explicitly, so install.root from the Cargo config is ignored.
 root=${CARGO_INSTALL_ROOT:-${CARGO_HOME:-${HOME:?}/.cargo}}
 case $root in
 /*) ;;
@@ -41,12 +41,12 @@ bin=$root/bin
 
 if [ "${1-}" = --uninstall ]; then
 	cargo uninstall --root "$root" tgtui
-	echo "Сессия и сводки в ~/.local/share/tgtui не удалены."
+	echo "The session and summaries in ~/.local/share/tgtui were kept."
 	exit 0
 fi
 
 CDPATH='' cd -- "$(dirname -- "$0")"
-# Путь всегда переустанавливается, поэтому повторный запуск ставит локальные правки.
+# A path is always reinstalled, so running this again installs local changes.
 cargo install --locked --root "$root" --path .
 
 in_path=
@@ -59,12 +59,12 @@ for dir in ${PATH-}; do
 done
 IFS=$old_ifs
 if [ -z "$in_path" ]; then
-	echo "Каталог $bin не входит в PATH. Добавьте его сами, например:"
+	echo "$bin is not in PATH. Add it yourself, for example:"
 	echo "  export PATH=\"$bin:\$PATH\""
 fi
 
 found=$(command -v tgtui || true)
 if [ -n "$found" ] && ! [ "$found" -ef "$bin/tgtui" ]; then
-	echo "Внимание: в PATH раньше находится другой tgtui: $found"
+	echo "Warning: another tgtui comes first in PATH: $found"
 fi
-echo "Запуск: tgtui  (при первом запуске спросит api_id и api_hash с https://my.telegram.org/apps)"
+echo "Run: tgtui  (the first run asks for api_id and api_hash from https://my.telegram.org/apps)"

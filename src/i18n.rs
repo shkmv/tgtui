@@ -579,7 +579,7 @@ pub const RU: Text = Text {
     important: "◆ Важно",
     decision: "✓ Решение",
     question: "? Вопрос",
-    need_ai_url: "Задайте ai_url и ai_model в ~/.config/tgtui/config.json. Пример в README.",
+    need_ai_url: "Задайте ai_url и ai_model в ~/.config/tgtui/config.json. Пример в docs/manual.ru.md.",
     need_ai_model: "Задайте модель: ai_model или TGTUI_AI_MODEL",
     bad_ai_url: "Нужен базовый HTTPS URL без ключа и параметров. HTTP разрешён только для localhost.",
     bad_ai_model: "Проверьте модель: ai_model или TGTUI_AI_MODEL",
