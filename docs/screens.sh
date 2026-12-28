@@ -9,8 +9,8 @@ trap 'rm -rf "$SCREENS"' EXIT
 TZ=UTC cargo test --locked -- --ignored --exact ui::screens::screens
 mkdir -p docs/screens
 for svg in "$SCREENS"/*.svg; do
-	size=$(sed -n '1s/^<svg xmlns="[^"]*" width="\([0-9]*\)[.0-9]*" height="\([0-9]*\)[.0-9]*".*/\1,\2/p' "$svg")
+	name=$(basename "$svg" .svg)
 	chromium --headless --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
-		--default-background-color=00000000 --window-size="$size" \
-		--screenshot="docs/screens/$(basename "$svg" .svg).png" "file://$svg" 2>/dev/null
+		--default-background-color=00000000 --window-size="${name##*.}" \
+		--screenshot="docs/screens/${name%.*}.png" "file://$svg" 2>/dev/null
 done
