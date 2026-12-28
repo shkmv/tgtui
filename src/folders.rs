@@ -153,7 +153,9 @@ impl Chat {
     }
 }
 
-pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
+/// `keep` names a folder id and the index of its open chat, which stays there even when it
+/// no longer matches.
+pub fn build(chats: &[Chat], filters: &[DialogFilter], keep: Option<(i32, usize)>) -> Vec<Folder> {
     let mut folders = Vec::new();
     let mut add = |id, title: &str, rows: Vec<usize>| {
         let unread = rows.iter().filter(|&&i| chats[i].unread()).count();
@@ -198,9 +200,10 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
             .copied()
             .filter(|&i| {
                 let c = &chats[i];
-                !excluded.contains(&c.peer.id)
-                    && (included.contains(&c.peer.id)
-                        || matches!(filter,DialogFilter::Filter(f) if matches_filter(c,f)))
+                keep == Some((id, i))
+                    || !excluded.contains(&c.peer.id)
+                        && (included.contains(&c.peer.id)
+                            || matches!(filter,DialogFilter::Filter(f) if matches_filter(c,f)))
             })
             .collect();
         rows.sort_by_key(|&i| {
@@ -224,13 +227,14 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter]) -> Vec<Folder> {
         (t().archive, |c| c.info.archived),
     ];
     for (n, (title, predicate)) in groups.into_iter().enumerate() {
+        let id = -1 - n as i32;
         let rows: Vec<_> = order
             .iter()
             .copied()
-            .filter(|&i| predicate(&chats[i]))
+            .filter(|&i| keep == Some((id, i)) || predicate(&chats[i]))
             .collect();
         if !rows.is_empty() {
-            add(-1 - n as i32, title, rows)
+            add(id, title, rows)
         }
     }
     folders

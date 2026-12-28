@@ -28,6 +28,16 @@ impl Picker {
         self.update(chats, groups);
     }
 
+    /// Selects the previously opened chat when the current one comes first, so Enter goes back.
+    pub fn skip(&mut self, current: Option<usize>, chats: &[Chat]) {
+        if let [first, second, ..] = &self.hits[..]
+            && Some(first.index) == current
+            && chats[second.index].opened > 0
+        {
+            self.selected = 1
+        }
+    }
+
     pub fn current(&self) -> Option<&Hit> {
         self.hits.get(self.selected)
     }
@@ -42,12 +52,12 @@ impl Picker {
         let mut buf = Vec::new();
         self.selected = 0;
         self.hits.clear();
-        let len = if self.folders {
-            groups.len()
+        let order = if self.folders {
+            (0..groups.len()).collect()
         } else {
-            chats.len()
+            groups[0].rows.clone()
         };
-        for index in 0..len {
+        for index in order {
             let name = if self.folders {
                 &groups[index].title
             } else {
@@ -65,7 +75,15 @@ impl Picker {
                 });
             }
         }
-        self.hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+        // Equal hits, as with an empty query: recently opened chats first, then the list order.
+        self.hits.sort_by_key(|hit| {
+            let opened = if self.folders {
+                0
+            } else {
+                chats[hit.index].opened
+            };
+            std::cmp::Reverse((hit.score, opened))
+        });
     }
 
     pub fn key(&mut self, key: K, chats: &[Chat], groups: &[Folder]) {

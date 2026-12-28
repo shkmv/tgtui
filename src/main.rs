@@ -539,6 +539,8 @@ struct Chat {
     read_ids: HashSet<i32>,
     /// `bumps` when mentions were last read here or elsewhere.
     mentions_at: u64,
+    /// `bumps` when the user last pressed a key in this chat's history or input.
+    opened: u64,
 }
 impl Chat {
     fn from_dialog(d: Dialog) -> Option<Self> {
@@ -575,6 +577,7 @@ impl Chat {
             mention_ids: HashSet::new(),
             read_ids: HashSet::new(),
             mentions_at: 0,
+            opened: 0,
         })
     }
     /// Keeps what live sync learned after the dialog snapshot `self` was taken. Returns true
@@ -587,6 +590,7 @@ impl Chat {
         // Counted in `old.mentions` either way, whether still newer or since deleted.
         let beyond = newer.len() as i32;
         self.draft = old.draft;
+        self.opened = old.opened;
         self.read_out = self.read_out.max(old.read_out);
         if old.bumped > since {
             self.bumped = old.bumped
@@ -1699,6 +1703,8 @@ impl App {
         if old.map(|p| p.0) != self.chat_position().map(|p| p.0) {
             self.marked.clear()
         }
+        // The folder may still hold the previous chat only because it was open.
+        self.dirty = true;
         self.unread_id = None;
         self.jump(Load::Open);
     }
@@ -1714,8 +1720,13 @@ impl App {
     /// `previous` names the peers at the old chat indexes when `chats` was replaced.
     fn rebuild_folders(&mut self, previous: Option<&[PeerId]>) {
         let active = self.folders.get(self.folder).map_or(0, |f| f.id);
-        let mut folders = folders::build(&self.chats, &self.filters);
         let old_peer = |index: usize| previous.map_or(self.chats[index].peer.id, |p| p[index]);
+        // Reading the open chat must not drop it from a folder of unread chats.
+        let open = self.index().map(old_peer);
+        let keep = (self.chats.iter())
+            .position(|c| Some(c.peer.id) == open)
+            .map(|i| (active, i));
+        let mut folders = folders::build(&self.chats, &self.filters, keep);
         for folder in &mut folders {
             if let Some(old) = self.folders.iter().find(|f| f.id == folder.id)
                 && let Some(&index) = old.rows.get(old.row)
@@ -1789,7 +1800,7 @@ impl App {
         let current = self.index();
         let picked = self.picked();
         self.rebuild_folders(None);
-        // A read filter may drop the open chat. Keep its history and draft paired with it.
+        // The folder itself may be gone. Keep the open chat's history and draft paired with it.
         if let Some(i) = current
             && self.index() != current
         {
@@ -1880,6 +1891,34 @@ impl App {
         self.folder = index;
         self.first = 0;
         self.focus = Focus::Chats;
+        self.dirty = true;
+    }
+    /// Opens chat `i` in the current folder or, when it is not there, in all chats.
+    fn open_chat(&mut self, i: usize) {
+        let folder = &mut self.folders[self.folder];
+        if let Some(pos) = folder.rows.iter().position(|&j| j == i) {
+            folder.row = pos;
+        } else {
+            self.show_in_all(i);
+        }
+        self.focus = Focus::History;
+    }
+    /// The next chat marked `@` or `!`, mentions first. Chats left without new messages since
+    /// come last, the longest left first, so a mention that stays unread does not block the rest.
+    fn next_waiting(&self) -> Option<usize> {
+        let open = self.index().filter(|_| self.focus == Focus::History);
+        (self.folders[0].rows.iter().copied())
+            .filter(|&i| Some(i) != open)
+            .filter(|&i| self.chats[i].mentioned() || self.chats[i].alert(&self.scopes))
+            .min_by_key(|&i| {
+                let chat = &self.chats[i];
+                let left = if chat.opened > chat.bumped {
+                    chat.opened
+                } else {
+                    0
+                };
+                (left, !chat.mentioned())
+            })
     }
     fn navigate(&mut self, key: K) {
         let list = matches!(self.focus, Focus::Chats | Focus::Search);
@@ -1928,11 +1967,18 @@ impl App {
             K::Char('м') => K::Char('v'),
             K::Char('ь') => K::Char('m'),
             K::Char('й') => K::Char('q'),
+            K::Char('т') => K::Char('n'),
             _ => key,
         }
     }
     async fn key(&mut self, client: &Client, key: K) -> Result<()> {
         self.status.clear();
+        if matches!(self.focus, Focus::History | Focus::Write)
+            && let Some(i) = self.index()
+        {
+            self.bumps += 1;
+            self.chats[i].opened = self.bumps;
+        }
         // The prompt belongs to the INSERT it was opened in.
         if self.focus != Focus::Write {
             self.path = None
@@ -1961,6 +2007,8 @@ impl App {
                     );
                     if self.picker.folders {
                         self.picker.selected = self.folder;
+                    } else {
+                        self.picker.skip(index, &self.chats);
                     }
                     self.focus = Focus::Search;
                     return Ok(());
@@ -1973,6 +2021,13 @@ impl App {
                         1
                     };
                     self.switch_folder((self.folder + step) % len);
+                    return Ok(());
+                }
+                K::Char('n') => {
+                    match self.next_waiting() {
+                        Some(i) => self.open_chat(i),
+                        None => self.status = t().no_waiting.into(),
+                    }
                     return Ok(());
                 }
                 K::Char('i' | 'a') if let Some(i) = index => {
@@ -2067,14 +2122,7 @@ impl App {
                     } else if self.picker.folders {
                         self.switch_folder(i);
                     } else {
-                        if let Some(pos) =
-                            self.folders[self.folder].rows.iter().position(|&j| j == i)
-                        {
-                            self.folders[self.folder].row = pos;
-                        } else {
-                            self.show_in_all(i);
-                        }
-                        self.focus = Focus::History;
+                        self.open_chat(i);
                     }
                 }
                 _ => self.picker.key(key, &self.chats, &self.folders),
@@ -2150,6 +2198,7 @@ impl App {
                     });
                     self.picker
                         .open(Focus::History, false, &self.chats, &self.folders);
+                    self.picker.skip(index, &self.chats);
                     self.focus = Focus::Search;
                 }
                 K::Char('e')

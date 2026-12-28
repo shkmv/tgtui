@@ -1173,9 +1173,10 @@ mod tests {
                 mention_ids: Default::default(),
                 read_ids: Default::default(),
                 mentions_at: 0,
+                opened: 0,
             })
         }
-        app.folders = crate::folders::build(&app.chats, &[]);
+        app.folders = crate::folders::build(&app.chats, &[], None);
         app.posts = Some(vec![
             post("Анна", "Тогда до встречи!"),
             post("Вы", "Да, буду к семи. Захвачу камеру."),
@@ -1519,10 +1520,104 @@ mod tests {
         app.confirm_read(receipt);
         assert_eq!(app.index(), Some(0));
         assert_eq!(app.folders[0].unread, 1);
-        assert_eq!(app.folders.iter().find(|f| f.id == -1).unwrap().rows, [1]);
+        // The read chat stays in the folder while it is open.
+        assert_eq!(app.folders[app.folder].id, -1);
+        assert_eq!(app.folders[app.folder].rows, [0, 1]);
+        assert_eq!(app.folders[app.folder].unread, 1);
         assert!(!app.chats[0].unread());
         assert!(render(&mut app, 120, 30).contains("Непрочитанные"));
         assert!(app.receipt.is_none());
+        // Moving on drops it, the next chat stays selected.
+        let old = app.chat_position();
+        app.focus = Focus::Chats;
+        app.navigate(crate::K::Down);
+        app.dirty = false;
+        app.reopen(old);
+        assert!(app.dirty);
+        app.update_folders();
+        assert_eq!(app.folders[app.folder].rows, [1]);
+        assert_eq!(app.index(), Some(1));
+        // The folder outlives its last unread chat until the user leaves.
+        app.chats[1].unread = 0;
+        app.update_folders();
+        assert_eq!((app.folders[app.folder].id, app.index()), (-1, Some(1)));
+        app.switch_folder(0);
+        app.update_folders();
+        assert!(app.folders.iter().all(|f| f.id != -1));
+    }
+
+    #[tokio::test]
+    async fn next_waiting_chat_visits_mentions_then_alerts() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.chats[1].unread = 1;
+        app.chats[2].unread = 1;
+        app.chats[3].unread = 1;
+        app.chats[3].info.muted = true;
+        app.chats[4].mentions = 1;
+        app.rebuild_folders(None);
+        // Reading never clears the mention, so its chat comes back only after the others.
+        for next in [4, 1, 2, 4] {
+            let key = app.normal_key(K::Char('т'));
+            app.key(&client, key).await.unwrap();
+            assert!(app.index() == Some(next) && app.focus == Focus::History);
+            app.chats[next].unread = 0;
+        }
+        // Only the open chat waits: nothing to go to.
+        app.key(&client, K::Char('n')).await.unwrap();
+        assert_eq!(app.index(), Some(4));
+        assert_eq!(app.status, "Других чатов с @ или ! нет");
+        // A new message puts a visited chat ahead of the ones already left.
+        app.chats[1].unread = 1;
+        app.live(incoming(&app, 2, 5), tokio::time::Instant::now());
+        app.key(&client, K::Char('n')).await.unwrap();
+        assert_eq!(app.index(), Some(2));
+        // Typing keeps the letter.
+        app.focus = Focus::Write;
+        app.key(&client, K::Char('n')).await.unwrap();
+        assert!(app.index() == Some(2) && app.chats[2].draft.text == "n");
+    }
+
+    #[tokio::test]
+    async fn quick_search_starts_from_recent_chats() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        // Without a previous chat the first hit is selected.
+        app.key(&client, K::Char('/')).await.unwrap();
+        assert_eq!(app.picker.selected, 0);
+        app.key(&client, K::Esc).await.unwrap();
+        app.open_chat(3);
+        // Enter right away switches between the last two chats.
+        for (from, to) in [(3, 0), (0, 3), (3, 0)] {
+            assert_eq!(app.index(), Some(from));
+            app.key(&client, K::Char('/')).await.unwrap();
+            assert_eq!(app.picker.hits[0].index, from);
+            app.key(&client, K::Enter).await.unwrap();
+            assert_eq!(app.index(), Some(to));
+        }
+        // The order survives a reload, the rest follow the list.
+        let mut chats = fixture().chats;
+        chats.reverse();
+        app.set_chats(chats);
+        app.key(&client, K::Char('/')).await.unwrap();
+        let titles: Vec<_> = (app.picker.hits.iter())
+            .map(|h| app.chats[h.index].title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Анна Зорина",
+                "Книжный клуб",
+                "Избранное",
+                "Дима",
+                "Скалолазание"
+            ]
+        );
+        // A better match beats a recent chat.
+        app.paste("дим");
+        assert_eq!(app.chats[app.picker.current().unwrap().index].title, "Дима");
     }
 
     #[tokio::test]
@@ -2472,14 +2567,14 @@ mod tests {
         assert_eq!(app.index(), Some(1));
         app.focus = Focus::Write;
         app.chats[1].draft.insert("ответ");
-        // The snapshot says the chat was read elsewhere, so it leaves the folder.
+        // The snapshot says the chat was read elsewhere. Being open, it stays in the folder.
         let mut chats = fixture().chats;
         chats[1].read_until = 20;
         chats[1].unread = 0;
         chats.reverse();
         app.set_chats(chats);
         let i = app.index().unwrap();
-        assert_eq!(app.folder, 0);
+        assert_eq!(app.folders[app.folder].id, -1);
         assert_eq!(app.chats[i].title, "Скалолазание");
         assert_eq!(app.chats[i].draft.text, "ответ");
         assert!(app.focus == Focus::Write);
@@ -2765,7 +2860,7 @@ mod tests {
         let _en = scoped(Lang::En);
         let client = test_client();
         let mut app = fixture();
-        app.folders = crate::folders::build(&app.chats, &[]);
+        app.folders = crate::folders::build(&app.chats, &[], None);
         let titles: Vec<_> = app.folders.iter().map(|f| f.title.as_str()).collect();
         assert_eq!(titles, ["All chats", "Unread", "Private", "Groups"]);
         let screen = render(&mut app, 120, 24);
