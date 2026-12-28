@@ -10,17 +10,25 @@ const H: f32 = 21.0;
 const PAD: f32 = 14.0;
 
 fn hex(color: Color, fallback: Color) -> String {
-    match (color, fallback) {
-        (Color::Rgb(r, g, b), _) | (_, Color::Rgb(r, g, b)) => format!("#{r:02x}{g:02x}{b:02x}"),
-        _ => unreachable!("the palette is RGB"),
+    if matches!(color, Color::Rgb(..)) {
+        color
+    } else {
+        fallback
     }
+    .to_string()
+}
+
+fn size(buffer: &Buffer) -> (f32, f32) {
+    (
+        f32::from(buffer.area.width) * W + 2.0 * PAD,
+        f32::from(buffer.area.height) * H + 2.0 * PAD,
+    )
 }
 
 /// Every symbol gets its own position, so fallback fonts cannot shift the grid.
 fn svg(buffer: &Buffer) -> String {
     let area = buffer.area;
-    let width = f32::from(area.width) * W + 2.0 * PAD;
-    let height = f32::from(area.height) * H + 2.0 * PAD;
+    let (width, height) = size(buffer);
     let mut out = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" font-family="JetBrainsMono Nerd Font, monospace" font-size="16" shape-rendering="crispEdges"><rect width="100%" height="100%" rx="10" fill="{}"/>"#,
         hex(pal().base, pal().base)
@@ -110,7 +118,10 @@ fn mock(ru: bool) -> App {
     };
     let me = l("You", "Вы");
     let anna = l("Anna", "Анна");
-    let mut app = tests::fixture();
+    let mut app = App {
+        focus: Focus::History,
+        ..App::default()
+    };
     let rows = [
         (
             l("Anna Frost", "Анна Зорина"),
@@ -153,27 +164,24 @@ fn mock(ru: bool) -> App {
             0,
         ),
     ];
-    for (i, (chat, (title, sender, text, kind, unread, mentions))) in
-        app.chats.iter_mut().zip(rows).enumerate()
-    {
-        chat.title = title.into();
-        chat.info.kind = kind;
+    for (i, (title, sender, text, kind, unread, mentions)) in rows.into_iter().enumerate() {
+        let mut last = tests::post(sender, text);
+        last.out = sender == me;
+        last.date = at(-(i as i64) * 17);
+        let mut chat = tests::chat(i as i64 + 1, title, kind, last);
         chat.info.muted = i == 4;
         chat.unread = unread;
         chat.mentions = mentions;
         chat.read_out = 5;
         chat.opened = 5 - i as u64;
-        let mut last = tests::post(sender, text);
-        last.out = sender == me;
-        last.date = at(-(i as i64) * 17);
-        chat.last = Some(last);
+        app.chats.push(chat);
     }
     app.folders = crate::folders::build(&app.chats, &[], None);
-    let reaction = |emoji: &str, mine| Reaction {
+    let reaction = |emoji: &str| Reaction {
         emoji: emoji.into(),
         custom: None,
         count: 1,
-        mine,
+        mine: true,
         paid: false,
     };
     let texts = [
@@ -216,8 +224,8 @@ fn mock(ru: bool) -> App {
         })
         .collect();
     posts[0].preview = Some(landscape());
-    posts[0].reactions = vec![reaction("🔥", true)];
-    posts[2].reactions = vec![reaction("👍", true)];
+    posts[0].reactions = vec![reaction("🔥")];
+    posts[2].reactions = vec![reaction("👍")];
     posts[3].reply = Some(Some(3));
     posts.reverse();
     app.posts = Some(posts);
@@ -230,12 +238,12 @@ fn screens() {
     let dir = std::path::PathBuf::from(std::env::var_os("SCREENS").unwrap());
     let save = |name: &str, w, h, draw: &mut dyn FnMut(&mut Frame)| {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| draw(f)).unwrap();
-        std::fs::write(
-            dir.join(format!("{name}.svg")),
-            svg(terminal.backend().buffer()),
-        )
-        .unwrap();
+        terminal.draw(draw).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (width, height) = size(buffer);
+        // docs/screens.sh takes the window size from the file name.
+        let file = format!("{name}.{},{}.svg", width as u32, height as u32);
+        std::fs::write(dir.join(file), svg(buffer)).unwrap();
     };
     for (lang, code, query) in [(Lang::En, "en", "clb"), (Lang::Ru, "ru", "кл")] {
         let _lang = i18n::scoped(lang);
@@ -243,8 +251,7 @@ fn screens() {
         save(&format!("chat.{code}"), 112, 36, &mut |f| app.draw(f));
         app.picker.open(app.focus, false, &app.chats, &app.folders);
         app.focus = Focus::Search;
-        app.picker.query.insert(query);
-        app.picker.update(&app.chats, &app.folders);
+        app.paste(query);
         save(&format!("search.{code}"), 112, 18, &mut |f| app.draw(f));
     }
     let text = "28.12.2026 18:45  ·  local-model  ·  Последние  ·  сообщений 48\n

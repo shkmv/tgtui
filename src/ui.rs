@@ -1134,7 +1134,38 @@ mod tests {
         }
     }
 
-    pub(super) fn fixture() -> App {
+    pub(super) fn chat(id: i64, title: &str, kind: crate::folders::Kind, last: Post) -> Chat {
+        Chat {
+            info: crate::folders::Info {
+                kind,
+                pinned: false,
+                saved: false,
+                marked: false,
+                archived: false,
+                muted: false,
+                scoped: false,
+            },
+            peer: PeerRef {
+                id: PeerId::user(id).unwrap(),
+                auth: PeerAuth::from_hash(0),
+            },
+            title: title.into(),
+            read_until: 0,
+            read_out: 0,
+            bumped: 0,
+            top: 1,
+            unread: 0,
+            last: Some(last),
+            draft: Draft::default(),
+            mentions: 0,
+            mention_ids: Default::default(),
+            read_ids: Default::default(),
+            mentions_at: 0,
+            opened: 0,
+        }
+    }
+
+    fn fixture() -> App {
         let mut app = App::default();
         for (i, (title, text)) in [
             ("Анна Зорина", "Тогда до встречи!"),
@@ -1146,39 +1177,15 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            app.chats.push(Chat {
-                info: crate::folders::Info {
-                    kind: if i == 1 || i == 3 {
-                        crate::folders::Kind::Group
-                    } else {
-                        crate::folders::Kind::Private
-                    },
-                    pinned: false,
-                    saved: false,
-                    marked: false,
-                    archived: false,
-                    muted: false,
-                    scoped: false,
-                },
-                peer: PeerRef {
-                    id: PeerId::user(i as i64 + 1).unwrap(),
-                    auth: PeerAuth::from_hash(0),
-                },
-                title: title.into(),
-                read_until: 0,
-                read_out: 0,
-                bumped: 0,
-                top: 1,
-                unread: if i == 1 { 12 } else { 0 },
-                last: Some(post(title, text)),
-                draft: Draft::default(),
-                mentions: 0,
-                mention_ids: Default::default(),
-                read_ids: Default::default(),
-                mentions_at: 0,
-                opened: 0,
-            })
+            let kind = if i == 1 || i == 3 {
+                crate::folders::Kind::Group
+            } else {
+                crate::folders::Kind::Private
+            };
+            app.chats
+                .push(chat(i as i64 + 1, title, kind, post(title, text)))
         }
+        app.chats[1].unread = 12;
         app.folders = crate::folders::build(&app.chats, &[], None);
         app.posts = Some(vec![
             post("Анна", "Тогда до встречи!"),
