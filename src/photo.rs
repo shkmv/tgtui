@@ -91,8 +91,16 @@ pub fn draw(frame: &mut Frame, area: Rect, photo: &DynamicImage) {
     }
 }
 
+/// herdr hides Kitty's `TERM` from its panes but passes the graphics through.
+// shortcut: herdr with `kitty_graphics = false` shows no photo, query the terminal if that matters.
+fn native(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    var("TMUX").is_none()
+        && (var("TERM").is_some_and(|term| term == "xterm-kitty")
+            || var("HERDR_ENV").is_some() && var("KITTY_PID").is_some())
+}
+
 pub fn kitty_size() -> Option<crossterm::terminal::WindowSize> {
-    if std::env::var("TERM").as_deref() != Ok("xterm-kitty") || std::env::var_os("TMUX").is_some() {
+    if !native(|name| std::env::var_os(name)) {
         return None;
     }
     crossterm::terminal::window_size()
@@ -143,6 +151,19 @@ pub fn clear_kitty() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_terminals() {
+        let check = |vars: &[(&str, &str)]| {
+            native(|name| vars.iter().find(|v| v.0 == name).map(|v| v.1.into()))
+        };
+        let term = ("TERM", "xterm-256color");
+        assert!(check(&[("TERM", "xterm-kitty")]));
+        assert!(!check(&[("TERM", "xterm-kitty"), ("TMUX", "x")]));
+        assert!(check(&[term, ("HERDR_ENV", "1"), ("KITTY_PID", "1")]));
+        assert!(!check(&[term, ("HERDR_ENV", "1")]));
+        assert!(!check(&[term, ("KITTY_PID", "1")]));
+    }
+
     #[test]
     fn kitty_chunks() {
         let size = crossterm::terminal::WindowSize {
