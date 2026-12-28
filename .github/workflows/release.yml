@@ -1,0 +1,78 @@
+name: Release
+
+# A version tag publishes a release. A manual run only builds the archives.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version and the changelog
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          grep -qF "## [$version]" CHANGELOG.md
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "v$version" ]; fi
+          echo "NAME=tgtui-$version-$CARGO_BUILD_TARGET" >> "$GITHUB_ENV"
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup update stable && rustup default stable && rustup target add "$CARGO_BUILD_TARGET"
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          mkdir "$NAME"
+          cp "target/$CARGO_BUILD_TARGET/release/tgtui" README.md README.ru.md CHANGELOG.md LICENSE "$NAME"
+          .github/third-party-licenses.sh "$CARGO_BUILD_TARGET" > "$NAME/THIRD-PARTY-LICENSES.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$NAME/RUST-LIBRARY-LICENSES.html"
+          "$NAME/tgtui" --version
+          file "$NAME/tgtui" | tee /dev/stderr | grep -q 'static'
+          tar --owner=0 --group=0 -czf "$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.arch }}
+          path: "*.tar.gz"
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish with the notes of this version from the changelog
+        run: |
+          awk -v v="## [${GITHUB_REF_NAME#v}]" 'index($0, v) == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md

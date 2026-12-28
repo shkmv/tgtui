@@ -2876,6 +2876,10 @@ impl App {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--version") {
+        println!("tgtui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     i18n::init();
     let (client, updates) = login().await?;
     // Fetched once so saved summaries open offline.

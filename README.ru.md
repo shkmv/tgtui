@@ -17,6 +17,18 @@
 
 ## Установка
 
+Скачайте из [последнего релиза](https://github.com/shkmv/tgtui/releases/latest) архив для своего процессора, `x86_64` или `aarch64`, и файл `SHA256SUMS`. Бинарники статические и работают в любом дистрибутиве Linux. В каталоге загрузки:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf tgtui-*-linux-musl.tar.gz
+install -Dm755 tgtui-*-linux-musl/tgtui ~/.local/bin/tgtui
+```
+
+Каталог `~/.local/bin` должен быть в `PATH`. Проверить, что архив собран этим репозиторием: `gh attestation verify <архив> --repo shkmv/tgtui`.
+
+### Из исходного кода
+
 Нужны стабильный Rust ([rustup](https://rustup.rs)) и компилятор C. В Arch и Omarchy: `sudo pacman -S --needed rustup base-devel && rustup default stable`.
 
 ```sh

@@ -17,6 +17,18 @@ This is an unofficial client, not affiliated with Telegram.
 
 ## Install
 
+Download the archive for your CPU, `x86_64` or `aarch64`, and `SHA256SUMS` from the [latest release](https://github.com/shkmv/tgtui/releases/latest). The binaries are static and run on any Linux distribution. In the download directory:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf tgtui-*-linux-musl.tar.gz
+install -Dm755 tgtui-*-linux-musl/tgtui ~/.local/bin/tgtui
+```
+
+`~/.local/bin` must be in your `PATH`. To check that an archive was built by this repository, run `gh attestation verify <archive> --repo shkmv/tgtui`.
+
+### From source
+
 You need stable Rust ([rustup](https://rustup.rs)) and a C compiler. On Arch and Omarchy: `sudo pacman -S --needed rustup base-devel && rustup default stable`.
 
 ```sh
