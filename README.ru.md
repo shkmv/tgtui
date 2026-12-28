@@ -1,5 +1,7 @@
 # tgtui
 
+[![Tests](https://github.com/shkmv/tgtui/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/shkmv/tgtui/actions/workflows/test.yml?query=branch%3Amaster)
+
 Минимальный Telegram-клиент для терминала на Linux с управлением с клавиатуры.
 
 [English version](README.md) · [Полное руководство](docs/manual.ru.md)
