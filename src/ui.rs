@@ -1058,6 +1058,9 @@ fn draft_lines(draft: &Draft, width: u16, writing: bool) -> (Vec<Line<'_>>, u16,
 }
 
 #[cfg(test)]
+mod screens;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Chat;
@@ -1111,7 +1114,7 @@ mod tests {
         );
     }
 
-    fn post(sender: &str, text: &str) -> Post {
+    pub(super) fn post(sender: &str, text: &str) -> Post {
         Post {
             id: 1,
             reply: None,
@@ -1131,7 +1134,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> App {
+    pub(super) fn fixture() -> App {
         let mut app = App::default();
         for (i, (title, text)) in [
             ("Анна Зорина", "Тогда до встречи!"),

@@ -4,6 +4,8 @@
 
 A minimal, keyboard-driven Telegram client for the Linux terminal.
 
+![Chat list and an open conversation with a photo, replies and reactions](docs/screens/chat.en.png)
+
 [Русская версия](README.ru.md) · [Full manual, in Russian](docs/manual.ru.md)
 
 - Vim-like keys that also work on the Russian layout; the interface is in English or Russian
@@ -13,7 +15,9 @@ A minimal, keyboard-driven Telegram client for the Linux terminal.
 - Optional private chat summaries through any OpenAI-compatible API, including a local model
 - Follows the current [Omarchy](https://omarchy.org) theme
 
-This is an unofficial client, not affiliated with Telegram.
+![Fuzzy chat search with a preview of the last message](docs/screens/search.en.png)
+
+The chats in the screenshots are made up. This is an unofficial client, not affiliated with Telegram.
 
 ## Install
 
