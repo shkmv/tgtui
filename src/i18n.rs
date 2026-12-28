@@ -93,7 +93,7 @@ fn ru_plural(n: usize, [one, few, many]: [&'static str; 3]) -> &'static str {
 /// Every interface text. Hints are `key action` pairs separated by three spaces.
 pub struct Text {
     // Startup.
-    pub need_tg_id: &'static str,
+    pub ask_id: &'static str,
     pub bad_tg_id: &'static str,
     pub ask_hash: &'static str,
     pub ask_phone: &'static str,
@@ -268,8 +268,8 @@ pub struct Text {
 }
 
 pub const EN: Text = Text {
-    need_tg_id: "Set TG_ID from my.telegram.org/apps",
-    bad_tg_id: "TG_ID must be the numeric api_id from my.telegram.org/apps",
+    ask_id: "api_id from my.telegram.org/apps: ",
+    bad_tg_id: "api_id must be the number from my.telegram.org/apps",
     ask_hash: "API hash from my.telegram.org/apps (input hidden): ",
     ask_phone: "Phone number with country code (input hidden): ",
     ask_code: "Telegram code: ",
@@ -405,10 +405,10 @@ pub const EN: Text = Text {
     important: "◆ Important",
     decision: "✓ Decision",
     question: "? Question",
-    need_ai_url: "Set TGTUI_AI_URL and TGTUI_AI_MODEL. See the README for an example.",
-    need_ai_model: "Set TGTUI_AI_MODEL",
+    need_ai_url: "Set ai_url and ai_model in ~/.config/tgtui/config.json. See the README.",
+    need_ai_model: "Set the model: ai_model or TGTUI_AI_MODEL",
     bad_ai_url: "Use a base HTTPS URL without a key or parameters. HTTP is allowed only for localhost.",
-    bad_ai_model: "Check TGTUI_AI_MODEL",
+    bad_ai_model: "Check the model: ai_model or TGTUI_AI_MODEL",
     api_http: "API returned HTTP",
     api_too_big: "API response too large",
     api_no_text: "No text in the API response",
@@ -442,8 +442,8 @@ pub const EN: Text = Text {
 };
 
 pub const RU: Text = Text {
-    need_tg_id: "Задайте TG_ID из my.telegram.org/apps",
-    bad_tg_id: "TG_ID должен быть числовым api_id с my.telegram.org/apps",
+    ask_id: "api_id с my.telegram.org/apps: ",
+    bad_tg_id: "api_id должен быть числом с my.telegram.org/apps",
     ask_hash: "API hash с my.telegram.org/apps (ввод скрыт): ",
     ask_phone: "Телефон с кодом страны (ввод скрыт): ",
     ask_code: "Код Telegram: ",
@@ -579,10 +579,10 @@ pub const RU: Text = Text {
     important: "◆ Важно",
     decision: "✓ Решение",
     question: "? Вопрос",
-    need_ai_url: "Задайте TGTUI_AI_URL и TGTUI_AI_MODEL. Пример в README.",
-    need_ai_model: "Задайте TGTUI_AI_MODEL",
+    need_ai_url: "Задайте ai_url и ai_model в ~/.config/tgtui/config.json. Пример в README.",
+    need_ai_model: "Задайте модель: ai_model или TGTUI_AI_MODEL",
     bad_ai_url: "Нужен базовый HTTPS URL без ключа и параметров. HTTP разрешён только для localhost.",
-    bad_ai_model: "Проверьте TGTUI_AI_MODEL",
+    bad_ai_model: "Проверьте модель: ai_model или TGTUI_AI_MODEL",
     api_http: "API вернул HTTP",
     api_too_big: "Слишком большой ответ API",
     api_no_text: "Нет текста в ответе API",

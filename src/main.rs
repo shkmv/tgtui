@@ -48,12 +48,34 @@ fn data_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var("HOME")?).join(".local/share/tgtui"))
 }
 
+/// The api_id from `TG_ID`, else the one saved by an earlier login, else asked for.
+fn api_id(
+    var: Option<String>,
+    saved: Option<String>,
+    ask: impl FnOnce() -> io::Result<String>,
+) -> Result<i32> {
+    let parse = |s: String| s.trim().parse().ok().filter(|id| *id > 0);
+    let id = match (var, saved.and_then(parse)) {
+        (Some(var), _) => parse(var),
+        (None, Some(id)) => Some(id),
+        (None, None) => parse(ask()?),
+    };
+    Ok(id.ok_or(t().bad_tg_id)?)
+}
+
 async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
-    let id: i32 = env::var("TG_ID")
-        .map_err(|_| t().need_tg_id)?
-        .parse()
-        .map_err(|_| t().bad_tg_id)?;
     let dir = data_dir()?;
+    let id_file = dir.join("api_id");
+    let id = api_id(
+        env::var("TG_ID").ok(),
+        fs::read_to_string(&id_file).ok(),
+        || {
+            eprint!("{}", t().ask_id);
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            Ok(line)
+        },
+    )?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -85,6 +107,8 @@ async fn login() -> Result<(Client, mpsc::Receiver<UpdatesLike>)> {
             }
         }
     }
+    // Saved only once it has worked, so a mistyped id is asked for again.
+    fs::write(id_file, id.to_string())?;
     Ok((client, updates))
 }
 
@@ -2897,4 +2921,20 @@ async fn main() -> Result<()> {
     ratatui::restore();
     execute!(io::stdout(), event::DisableBracketedPaste)?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_id_is_asked_for_only_when_unknown() {
+        let some = |s: &str| Some(s.to_string());
+        let never = || -> io::Result<String> { panic!("asked") };
+        assert_eq!(api_id(some("1"), some("2"), never).unwrap(), 1);
+        assert_eq!(api_id(None, some("2\n"), never).unwrap(), 2);
+        assert_eq!(api_id(None, some("junk"), || Ok("3\n".into())).unwrap(), 3);
+        assert!(api_id(some("junk"), some("2"), never).is_err());
+        assert!(api_id(None, None, || Ok(String::new())).is_err());
+    }
 }

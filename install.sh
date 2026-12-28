@@ -67,4 +67,4 @@ found=$(command -v tgtui || true)
 if [ -n "$found" ] && ! [ "$found" -ef "$bin/tgtui" ]; then
 	echo "Внимание: в PATH раньше находится другой tgtui: $found"
 fi
-echo "Запуск: TG_ID=123456 tgtui  (подставьте свой api_id)"
+echo "Запуск: tgtui  (при первом запуске спросит api_id и api_hash с https://my.telegram.org/apps)"

@@ -11,7 +11,7 @@ use std::{
     env, fs,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -41,10 +41,35 @@ struct Config {
 
 impl Config {
     fn load() -> Result<Self> {
-        let base = env::var("TGTUI_AI_URL").map_err(|_| t().need_ai_url)?;
-        let model = env::var("TGTUI_AI_MODEL").map_err(|_| t().need_ai_model)?;
-        let key = env::var("TGTUI_AI_KEY").ok().filter(|k| !k.is_empty());
-        Self::new(&base, model, key)
+        let dir = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map_or_else(
+                || env::var("HOME").map(|h| Path::new(&h).join(".config")),
+                Ok,
+            )?;
+        Self::read(|name| env::var(name).ok(), &dir.join("tgtui/config.json"))
+    }
+    /// All from the environment when it names a server, else all from the file, so a saved
+    /// key never goes to a server set elsewhere.
+    fn read(var: impl Fn(&str) -> Option<String>, path: &Path) -> Result<Self> {
+        let (base, model, key) = if let Some(base) = var("TGTUI_AI_URL") {
+            (Some(base), var("TGTUI_AI_MODEL"), var("TGTUI_AI_KEY"))
+        } else {
+            let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+            let file: Value = match fs::read(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| named(&e))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+                Err(e) => return Err(named(&e).into()),
+            };
+            let get = |name: &str| file[name].as_str().map(String::from);
+            (get("ai_url"), get("ai_model"), get("ai_key"))
+        };
+        Self::new(
+            &base.ok_or(t().need_ai_url)?,
+            model.ok_or(t().need_ai_model)?,
+            key.filter(|k| !k.is_empty()),
+        )
     }
     fn new(base: &str, model: String, key: Option<String>) -> Result<Self> {
         let url = Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/')))?;
@@ -356,6 +381,33 @@ mod tests {
         net::TcpListener,
         os::unix::fs::PermissionsExt,
     };
+
+    #[test]
+    fn config_comes_from_file_or_environment_never_both() {
+        let path = env::temp_dir().join(format!("tgtui-config-{}.json", std::process::id()));
+        let unset = |_: &str| None;
+        assert!(Config::read(unset, &path).is_err());
+        fs::write(
+            &path,
+            r#"{"ai_url":"https://a.test/v1","ai_model":"m","ai_key":"k"}"#,
+        )
+        .unwrap();
+        let file = Config::read(unset, &path).unwrap();
+        let url = |name: &str| match name {
+            "TGTUI_AI_URL" => Some("https://b.test".to_string()),
+            "TGTUI_AI_MODEL" => Some("n".to_string()),
+            _ => None,
+        };
+        let var = Config::read(url, &path).unwrap();
+        fs::write(&path, "{").unwrap();
+        let broken = Config::read(unset, &path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(file.url.as_str(), "https://a.test/v1/chat/completions");
+        assert_eq!((file.model.as_str(), file.key.as_deref()), ("m", Some("k")));
+        assert_eq!(var.url.host_str(), Some("b.test"));
+        assert_eq!((var.model.as_str(), var.key), ("n", None));
+        assert!(broken.is_err());
+    }
 
     #[tokio::test]
     async fn protected_messages_are_not_shared() {
