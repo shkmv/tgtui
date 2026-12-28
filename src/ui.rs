@@ -273,8 +273,9 @@ impl App {
             w,
             h,
         );
-        let count = draft.text.chars().count();
-        let limit = if draft.photo.is_some() { 1024 } else { 4096 };
+        let (sent, entities) = markdown::outgoing(&draft.text);
+        let count = sent.chars().count();
+        let limit = draft.limit();
         let count = format!(" {count}/{limit} ").fg(if count > limit {
             pal().warning
         } else {
@@ -322,7 +323,6 @@ impl App {
                 return center(f, text, t().draft_empty);
             }
             // Exactly what will be sent, drawn as the history will draw it.
-            let (sent, entities) = markdown::outgoing(&draft.text);
             let lines = markdown::Format::new(Some(&entities), None).lines(&sent);
             let preview = Paragraph::new(lines).wrap(Wrap { trim: false });
             let bottom = preview
@@ -1580,6 +1580,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_marks_change_from_the_list() {
+        use crate::{K, Live};
+        let mut app = fixture();
+        assert_eq!(app.normal_key(K::Char('Г')), K::Char('U'));
+        assert_eq!(app.normal_key(K::Char('Ь')), K::Char('M'));
+        app.focus = Focus::Chats;
+        // Reading a whole chat covers its newest message and its manual mark.
+        app.chats[1].top = 40;
+        app.chats[1].info.marked = true;
+        let receipt = app.whole_receipt(1);
+        assert_eq!(
+            (receipt.max_id, receipt.remaining, receipt.marked),
+            (40, 0, true)
+        );
+        app.confirm_read(receipt);
+        assert!(!app.chats[1].unread() && app.chats[1].read_until == 40);
+        // A mark alone moves no read boundary.
+        app.chats[1].info.marked = true;
+        assert_eq!(app.whole_receipt(1).max_id, 0);
+        // The mark follows other devices and puts the chat among the waiting ones.
+        let peer = app.chats[2].peer.id;
+        let now = tokio::time::Instant::now();
+        app.dirty = false;
+        app.live(Live::Marked { peer, unread: true }, now);
+        assert!(app.dirty && app.chats[2].unread() && app.chats[2].alert(&app.scopes));
+        app.live(
+            Live::Marked {
+                peer,
+                unread: false,
+            },
+            now,
+        );
+        assert!(!app.chats[2].unread());
+        // A failure names itself and reloads the list, which may have changed anyway.
+        assert!(!app.stale);
+        let failed = app.chat_changed::<()>(Err("сеть".into())).unwrap_err();
+        assert_eq!(failed.to_string(), "Не удалось изменить чат · сеть");
+        assert!(app.stale);
+        // While the first load goes on, `n` does not claim there is nothing.
+        app.chats[1].info.marked = false;
+        app.more = Some(tokio::spawn(std::future::pending()));
+        app.key(&test_client(), K::Char('n')).await.unwrap();
+        assert!(app.status.contains("ещё загружается"));
+        app.replace = true;
+        app.key(&test_client(), K::Char('n')).await.unwrap();
+        assert_eq!(app.status, "Других чатов с @ или ! нет");
+    }
+
+    #[tokio::test]
     async fn quick_search_starts_from_recent_chats() {
         use crate::K;
         let client = test_client();
@@ -2491,8 +2540,12 @@ mod tests {
         assert!(app.dirty && app.chats[2].unread == 0 && app.chats[2].read_until == 5);
         // Only messages in the open chat ask for history.
         assert!(app.live(incoming(&app, 0, 7), now));
-        assert!(app.live(Live::Deleted(None), now));
-        assert!(!app.live(Live::Deleted(Some(peer)), now));
+        let deleted = |channel| Live::Deleted {
+            channel,
+            ids: vec![],
+        };
+        assert!(app.live(deleted(None), now));
+        assert!(!app.live(deleted(Some(peer)), now));
         // A chat outside the list falls back to a full reload.
         let mut unknown = incoming(&app, 4, 9);
         if let Live::Message { peer, .. } = &mut unknown {
@@ -2706,7 +2759,13 @@ mod tests {
         // Another message stays on screen after a recovery.
         app.live(Live::Lost("сеть".into()), now);
         app.status = "Отправка…".into();
-        app.live(Live::Deleted(None), now);
+        app.live(
+            Live::Deleted {
+                channel: None,
+                ids: vec![],
+            },
+            now,
+        );
         assert!(!app.lost && app.status == "Отправка…");
     }
 
@@ -3931,5 +3990,61 @@ mod tests {
         }
         .into());
         assert!(matches!(one, Some(Live::Notify { peer: p, .. }) if p == app.chats[0].peer.id));
+    }
+
+    #[test]
+    fn message_during_a_read_stays_unread() {
+        let mut app = fixture();
+        let chat = &mut app.chats[1];
+        (chat.unread, chat.top, chat.read_until) = (1, 100, 99);
+        let receipt = app.whole_receipt(1);
+        app.live(incoming(&app, 1, 101), tokio::time::Instant::now());
+        app.confirm_read(receipt);
+        assert_eq!((app.chats[1].unread, app.chats[1].read_until), (1, 100));
+    }
+
+    #[test]
+    fn deleted_unread_or_last_message_reloads_the_list() {
+        use crate::Live;
+        let mut app = fixture();
+        let now = tokio::time::Instant::now();
+        let chat = &mut app.chats[1];
+        (chat.unread, chat.top, chat.read_until) = (2, 102, 100);
+        let mut stale = |channel, id| {
+            app.stale = false;
+            let ids = vec![id];
+            app.live(Live::Deleted { channel, ids }, now);
+            app.stale
+        };
+        assert!(stale(None, 101) && stale(None, 102));
+        assert!(!stale(None, 50));
+        // The same id in a channel is another message.
+        assert!(!stale(PeerId::channel(7), 101));
+        app.chats[1].unread = 0;
+        app.stale = false;
+        app.live(
+            Live::Deleted {
+                channel: None,
+                ids: vec![102],
+            },
+            now,
+        );
+        assert!(app.stale);
+    }
+
+    #[tokio::test]
+    async fn limit_counts_the_sent_text() {
+        let mut app = fixture();
+        app.focus = Focus::Write;
+        app.editor = true;
+        let link = format!("[слово](https://example.com/{}) ", "a".repeat(80));
+        app.chats[0].draft.text = link.repeat(40);
+        assert!(render(&mut app, 96, 30).contains(" 240/4096 "));
+        // The offline client fails later than the length check.
+        let error = app.send(&test_client(), 0).await.unwrap_err().to_string();
+        assert_ne!(error, t().too_long);
+        app.chats[0].draft.text = "я".repeat(4097);
+        let error = app.send(&test_client(), 0).await.unwrap_err().to_string();
+        assert_eq!(error, t().too_long);
     }
 }

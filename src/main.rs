@@ -28,7 +28,7 @@ use grammers_session::{
 use i18n::t;
 use ratatui::DefaultTerminal;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs, io,
     ops::Range,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -393,6 +393,14 @@ struct Draft {
     photo: Option<Attachment>,
 }
 impl Draft {
+    /// Longest text Telegram takes with this draft, counted without Markdown markers.
+    fn limit(&self) -> usize {
+        if self.photo.is_some() {
+            CAPTION
+        } else {
+            MESSAGE
+        }
+    }
     fn paste_content(&mut self, content: clipboard::Content) -> Result<()> {
         match content {
             clipboard::Content::Text(text) => self.insert(&pasted(&text)),
@@ -666,6 +674,8 @@ impl Chat {
 struct Receipt {
     peer: PeerRef,
     max_id: i32,
+    /// Unread count when the receipt was made: anything above it arrived later.
+    unread: i32,
     remaining: i32,
     marked: bool,
 }
@@ -692,16 +702,55 @@ impl Receipt {
             }
         }
         if self.marked {
-            client
-                .invoke(&tl::functions::messages::MarkDialogUnread {
-                    unread: false,
-                    parent_peer: None,
-                    peer: tl::types::InputDialogPeer { peer: peer.into() }.into(),
-                })
-                .await?;
+            mark_unread(&client, peer, false).await?;
         }
         Ok(self)
     }
+}
+
+/// Sets or clears the chat's manual unread mark.
+async fn mark_unread(client: &Client, peer: PeerRef, unread: bool) -> Result<()> {
+    client
+        .invoke(&tl::functions::messages::MarkDialogUnread {
+            unread,
+            parent_peer: None,
+            peer: tl::types::InputDialogPeer { peer: peer.into() }.into(),
+        })
+        .await?;
+    Ok(())
+}
+
+/// Mutes the chat for good or unmutes it, and returns its new settings.
+async fn mute(
+    client: &Client,
+    peer: PeerRef,
+    muted: bool,
+) -> Result<tl::enums::PeerNotifySettings> {
+    let target: tl::enums::InputNotifyPeer =
+        tl::types::InputNotifyPeer { peer: peer.into() }.into();
+    // An omitted field returns to its default, so the chat's own sound and previews are resent.
+    let tl::enums::PeerNotifySettings::Settings(mut own) = client
+        .invoke(&tl::functions::account::GetNotifySettings {
+            peer: target.clone(),
+        })
+        .await?;
+    own.mute_until = Some(if muted { i32::MAX } else { 0 });
+    let settings = tl::types::InputPeerNotifySettings {
+        show_previews: own.show_previews,
+        silent: own.silent,
+        mute_until: own.mute_until,
+        sound: own.other_sound.clone(),
+        stories_muted: own.stories_muted,
+        stories_hide_sender: own.stories_hide_sender,
+        stories_sound: own.stories_other_sound.clone(),
+    };
+    client
+        .invoke(&tl::functions::account::UpdateNotifySettings {
+            peer: target,
+            settings: settings.into(),
+        })
+        .await?;
+    Ok(own.into())
 }
 
 /// Telegram drops a typing status that is not repeated within about six seconds.
@@ -720,6 +769,7 @@ const PASTE: K = K::Char('\u{16}');
 /// Telegram limits for an uploaded photo and its caption.
 const PHOTO_BYTES: u64 = 10 * 1000 * 1000;
 const CAPTION: usize = 1024;
+const MESSAGE: usize = 4096;
 /// A photo upload gets its own wait, the message itself the usual 30 seconds.
 const PHOTO_UPLOAD: Duration = Duration::from_secs(120);
 const SEND_WAIT: Duration = Duration::from_secs(30);
@@ -804,6 +854,23 @@ fn ctrl_c(key: &event::KeyEvent) -> bool {
     key.modifiers.contains(Mod::CONTROL) && matches!(key.code, K::Char('c' | 'с'))
 }
 
+/// Waits for a key that stops a running send: Esc, or Ctrl+C, which returns true and quits.
+/// Other input is kept in `queued` for after the send.
+async fn interrupted(queued: &mut VecDeque<Event>) -> io::Result<bool> {
+    loop {
+        while event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(k) if ctrl_c(&k) => return Ok(true),
+                Event::Key(k) if k.code == K::Esc && k.kind == event::KeyEventKind::Press => {
+                    return Ok(false);
+                }
+                event => queued.push_back(event),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await
+    }
+}
+
 /// Live Telegram event, converted off the UI task.
 enum Live {
     Message {
@@ -813,8 +880,11 @@ enum Live {
         /// Sent without notification.
         silent: bool,
     },
-    /// Only channel deletions name their chat.
-    Deleted(Option<PeerId>),
+    /// Only channel deletions name their chat, other ids are unique per account.
+    Deleted {
+        channel: Option<PeerId>,
+        ids: Vec<i32>,
+    },
     ReadInbox {
         peer: PeerId,
         max_id: i32,
@@ -833,6 +903,11 @@ enum Live {
     Typing {
         peer: PeerId,
         active: bool,
+    },
+    /// The manual unread mark of a chat changed on another device.
+    Marked {
+        peer: PeerId,
+        unread: bool,
     },
     /// Notification settings of one chat changed on any device.
     Notify {
@@ -863,7 +938,10 @@ impl Live {
         Some(match update {
             Update::NewMessage(m) => Self::message(m.into_inner(), false),
             Update::MessageEdited(m) => Self::message(m.into_inner(), true),
-            Update::MessageDeleted(d) => Self::Deleted(d.channel_id().and_then(PeerId::channel)),
+            Update::MessageDeleted(d) => Self::Deleted {
+                channel: d.channel_id().and_then(PeerId::channel),
+                ids: d.into_messages(),
+            },
             Update::Raw(raw) => match raw.raw {
                 Raw::ReadHistoryInbox(u) if u.top_msg_id.is_none() => Self::ReadInbox {
                     peer: u.peer.into(),
@@ -878,6 +956,13 @@ impl Live {
                 Raw::ReadHistoryOutbox(u) => Self::ReadOutbox {
                     peer: u.peer.into(),
                     max_id: u.max_id,
+                },
+                Raw::DialogUnreadMark(u) if u.saved_peer_id.is_none() => Self::Marked {
+                    peer: match u.peer {
+                        tl::enums::DialogPeer::Peer(p) => p.peer.into(),
+                        _ => return None,
+                    },
+                    unread: u.unread,
                 },
                 Raw::ReadMessagesContents(u) => Self::Contents {
                     channel: None,
@@ -1279,7 +1364,19 @@ impl App {
                 }
                 open == Some(peer)
             }
-            Live::Deleted(peer) => peer.is_none() || peer == open,
+            Live::Deleted { channel, ids } => {
+                // The badge and the preview may cover a deleted message. A reload settles them.
+                self.stale |= (self.chats.iter())
+                    .filter(|c| match channel {
+                        Some(channel) => c.peer.id == channel,
+                        None => c.peer.id.kind() != PeerKind::Channel,
+                    })
+                    .any(|c| {
+                        ids.iter()
+                            .any(|&id| id == c.top || c.unread > 0 && id > c.read_until)
+                    });
+                channel.is_none() || channel == open
+            }
             Live::ReadInbox {
                 peer,
                 max_id,
@@ -1329,14 +1426,12 @@ impl App {
                 }
                 open.is_some()
             }
+            Live::Marked { peer, unread } => {
+                self.set_marked(peer, unread);
+                false
+            }
             Live::Notify { peer, settings } => {
-                if let Some(i) = self.find(peer) {
-                    self.chats[i].info.notify(&settings);
-                    // Folders may exclude muted chats.
-                    self.dirty = true;
-                }
-                // A reload in flight may hold the old settings: the next one settles them.
-                self.stale |= self.more.is_some();
+                self.set_notify(peer, &settings);
                 false
             }
             Live::NotifyScope { scope, settings } => {
@@ -1365,6 +1460,74 @@ impl App {
             }
             Live::Back => false,
         }
+    }
+    fn set_marked(&mut self, peer: PeerId, unread: bool) {
+        if let Some(i) = self.find(peer) {
+            self.chats[i].info.marked = unread;
+            self.dirty = true;
+        }
+        // A reload in flight may hold the old mark: the next one settles it.
+        self.stale |= self.more.is_some();
+    }
+    fn set_notify(&mut self, peer: PeerId, settings: &tl::enums::PeerNotifySettings) {
+        if let Some(i) = self.find(peer) {
+            self.chats[i].info.notify(settings);
+            // Folders may exclude muted chats.
+            self.dirty = true;
+        }
+        // A reload in flight may hold the old settings: the next one settles them.
+        self.stale |= self.more.is_some();
+    }
+    /// Unwraps the answer to a change of a chat. A failed request may still have reached
+    /// Telegram, so the list reloads.
+    fn chat_changed<T>(&mut self, result: Result<T>) -> Result<T> {
+        result.map_err(|e| {
+            self.stale = true;
+            format!("{} · {e}", t().chat_failed).into()
+        })
+    }
+    /// What reads chat `i` whole, up to the newest message known here.
+    fn whole_receipt(&self, i: usize) -> Receipt {
+        let chat = &self.chats[i];
+        Receipt {
+            peer: chat.peer,
+            max_id: if chat.unread > 0 { chat.top } else { 0 },
+            unread: chat.unread,
+            remaining: 0,
+            marked: chat.info.marked,
+        }
+    }
+    /// Marks an unread chat read without opening it, and a read one unread.
+    async fn toggle_read(&mut self, client: &Client, i: usize) -> Result<()> {
+        const LIMIT: Duration = Duration::from_secs(10);
+        if self.chats[i].unread() {
+            let request = timeout(LIMIT, self.whole_receipt(i).send(client.clone())).await;
+            let receipt = self.chat_changed(request.unwrap_or_else(|e| Err(e.into())))?;
+            self.stale |= receipt.marked && self.more.is_some();
+            self.confirm_read(receipt);
+            self.status = t().chat_read.into();
+        } else {
+            let peer = self.chats[i].peer;
+            let request = timeout(LIMIT, mark_unread(client, peer, true)).await;
+            self.chat_changed(request.unwrap_or_else(|e| Err(e.into())))?;
+            self.set_marked(peer.id, true);
+            self.status = t().chat_unread.into();
+        }
+        Ok(())
+    }
+    async fn toggle_mute(&mut self, client: &Client, i: usize) -> Result<()> {
+        let peer = self.chats[i].peer;
+        let muted = !self.chats[i].quiet(&self.scopes);
+        let request = timeout(Duration::from_secs(10), mute(client, peer, muted)).await;
+        let settings = self.chat_changed(request.unwrap_or_else(|e| Err(e.into())))?;
+        self.set_notify(peer.id, &settings);
+        self.status = if muted {
+            t().chat_muted
+        } else {
+            t().chat_unmuted
+        }
+        .into();
+        Ok(())
     }
     /// Counts and lifts a message newer than any seen in chat `i`, whichever source saw it
     /// first. Returns false for a copy of a message already counted.
@@ -1465,6 +1628,7 @@ impl App {
         Some(Receipt {
             peer: chat.peer,
             max_id,
+            unread: chat.unread,
             remaining,
             marked: chat.info.marked,
         })
@@ -1477,7 +1641,7 @@ impl App {
         let was_unread = chat.unread();
         if receipt.max_id > chat.read_until {
             chat.read_until = receipt.max_id;
-            chat.unread = receipt.remaining;
+            chat.unread = receipt.remaining + (chat.unread - receipt.unread).max(0);
         }
         if receipt.marked {
             chat.info.marked = false;
@@ -1968,6 +2132,8 @@ impl App {
             K::Char('ь') => K::Char('m'),
             K::Char('й') => K::Char('q'),
             K::Char('т') => K::Char('n'),
+            K::Char('Г') => K::Char('U'),
+            K::Char('Ь') => K::Char('M'),
             _ => key,
         }
     }
@@ -2026,6 +2192,10 @@ impl App {
                 K::Char('n') => {
                     match self.next_waiting() {
                         Some(i) => self.open_chat(i),
+                        // The first load is still adding chats, a refresh already has them.
+                        None if self.more.is_some() && !self.replace => {
+                            self.status = t().no_waiting_yet.into()
+                        }
                         None => self.status = t().no_waiting.into(),
                     }
                     return Ok(());
@@ -2130,6 +2300,8 @@ impl App {
             Focus::Chats => match key {
                 K::Enter | K::Right | K::Tab if index.is_some() => self.focus = Focus::History,
                 K::Char('r') | K::F(5) => self.dialogs(client).await?,
+                K::Char('U') if let Some(i) = index => self.toggle_read(client, i).await?,
+                K::Char('M') if let Some(i) = index => self.toggle_mute(client, i).await?,
                 _ => self.navigate(key),
             },
             Focus::History => match key {
@@ -2289,14 +2461,15 @@ impl App {
         if draft.text.trim().is_empty() && draft.photo.is_none() {
             return Ok(());
         }
-        let count = draft.text.chars().count();
-        if draft.photo.is_some() && count > CAPTION {
-            return Err(t().caption_too_long.into());
-        }
-        if count > 4096 {
-            return Err(t().too_long.into());
-        }
         let (text, entities) = ui::markdown::outgoing(&draft.text);
+        if text.chars().count() > draft.limit() {
+            return Err(if draft.photo.is_some() {
+                t().caption_too_long
+            } else {
+                t().too_long
+            }
+            .into());
+        }
         let mut message = InputMessage::new()
             .text(text)
             .fmt_entities(entities)
@@ -2353,19 +2526,25 @@ impl App {
         let mut again = false;
         let mut flush: Option<Instant> = None;
         let mut resync = Instant::now();
-        let mut native = false;
+        // Window size the photo on screen was sent to Kitty for.
+        let mut shown = None;
+        // Keys pressed while a message was being sent.
+        let mut queued = VecDeque::new();
         let mut reading: Option<tokio::task::JoinHandle<Result<Receipt>>> = None;
         let mut retry = Instant::now();
         let mut watch = theme::Watch::from_env();
         watch.tick(Instant::now());
         'draw: loop {
-            if native {
+            let size = self.image.as_ref().and_then(|_| photo::kitty_size());
+            let fit = (size.as_ref()).map(|s| (s.columns, s.rows, s.width, s.height));
+            // Kitty keeps the photo, so a redraw for a live event does not send it again.
+            let resend = fit != shown;
+            if resend && shown.is_some() {
                 photo::clear_kitty()?;
             }
-            let size = self.image.as_ref().and_then(|_| photo::kitty_size());
-            native = size.is_some();
-            terminal.draw(|f| self.draw_frame(f, native))?;
-            if let (Some(image), Some(size)) = (&self.image, size) {
+            shown = fit;
+            terminal.draw(|f| self.draw_frame(f, fit.is_some()))?;
+            if resend && let (Some(image), Some(size)) = (&self.image, size) {
                 photo::kitty(&mut io::stdout().lock(), image, size)?;
             }
             if reading.is_none()
@@ -2377,7 +2556,7 @@ impl App {
                     timeout(Duration::from_secs(30), receipt.send(client)).await?
                 }));
             }
-            while !event::poll(Duration::from_millis(50))? {
+            while queued.is_empty() && !event::poll(Duration::from_millis(50))? {
                 let now = Instant::now();
                 if watch.tick(now) {
                     continue 'draw;
@@ -2518,7 +2697,11 @@ impl App {
                 }
             }
             let old = self.chat_position();
-            let key = match event::read()? {
+            let input = match queued.pop_front() {
+                Some(event) => event,
+                None => event::read()?,
+            };
+            let key = match input {
                 Event::Key(k) if k.kind != event::KeyEventKind::Release => {
                     let code = if k.modifiers.contains(Mod::CONTROL) && self.image.is_none() {
                         ctrl_key(self.focus, k.code)
@@ -2577,6 +2760,11 @@ impl App {
                     t().refreshing
                 } else if self.react.is_some() && key == K::Enter {
                     t().sending_reaction
+                } else if self.focus == Focus::Chats
+                    && matches!(key, K::Char('U' | 'M'))
+                    && !self.overlay()
+                {
+                    t().changing_chat
                 } else if self.focus == Focus::History
                     && key == K::Char('m')
                     && self.ackable().is_some_and(|(_, p)| !p.fragile)
@@ -2604,10 +2792,35 @@ impl App {
                 && self
                     .index()
                     .is_some_and(|i| self.chats[i].draft.photo.is_some());
-            let done = if photo {
-                Ok(self.key(&client, key).await)
+            let request = async {
+                if photo {
+                    Ok(self.key(&client, key).await)
+                } else {
+                    timeout(Duration::from_secs(30), self.key(&client, key)).await
+                }
+            };
+            let done = if sending {
+                tokio::select! {
+                    done = request => Some(done),
+                    quit = interrupted(&mut queued) => {
+                        if quit? {
+                            return Ok(());
+                        }
+                        None
+                    }
+                }
             } else {
-                timeout(Duration::from_secs(30), self.key(&client, key)).await
+                Some(request.await)
+            };
+            let Some(done) = done else {
+                // The message may have left already. Keys meant for after it do not apply.
+                queued.clear();
+                self.status = t().check_history.into();
+                if let Some(job) = task.take() {
+                    job.abort()
+                }
+                next = Instant::now() + Duration::from_millis(180);
+                continue;
             };
             match done {
                 Ok(Ok(())) => {}
