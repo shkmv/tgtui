@@ -2,6 +2,10 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Chat search also looks in the messages of all chats and opens the chat at the found message
+
 ## [0.2.0] - 2026-12-29
 
 - Every chat has a tag with initials and its own color, groups, channels and bots are labeled

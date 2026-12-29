@@ -9,7 +9,7 @@ A minimal, keyboard-driven Telegram client for the Linux terminal.
 [Русская версия](README.ru.md) · [Full manual, in Russian](docs/manual.ru.md)
 
 - Vim-like keys that also work on the Russian layout; the interface is in English or Russian
-- Folders, fuzzy chat search, and a jump to the next chat that needs you
+- Folders, fuzzy chat search, search in all messages, and a jump to the next chat that needs you
 - Replies, forwards, reactions, photos, and drafts with Markdown
 - Live updates, typing status and read receipts
 - Optional private chat summaries through any OpenAI-compatible API, including a local model
@@ -58,7 +58,7 @@ The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=r
 | Key | Action |
 | --- | --- |
 | j / k, h / l | Move, switch between chats and messages |
-| Ctrl+P, Space or / | Find a chat |
+| Ctrl+P, Space or / | Find a chat by title or by its messages |
 | f, [ and ] | Pick a folder, previous and next folder |
 | n | Next chat with a mention or an unmuted unread message |
 | U / M | Toggle read, toggle mute (chat list) |
