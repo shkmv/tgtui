@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
 
 - Every chat has a tag with initials and its own color, groups, channels and bots are labeled
 - The recipient is shown next to the input, in the large editor and in the forward confirmation
@@ -23,4 +23,5 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.2.0]: https://github.com/shkmv/tgtui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shkmv/tgtui/releases/tag/v0.1.0
