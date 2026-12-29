@@ -2,6 +2,13 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Every chat has a tag with initials and its own color, groups, channels and bots are labeled
+- The recipient is shown next to the input, in the large editor and in the forward confirmation
+- Ctrl+Z deletes a just sent or forwarded message for everyone within 10 seconds
+- Photos open in full quality inside herdr started from Kitty
+
 ## [0.1.0] - 2026-12-28
 
 First public release.

@@ -1,4 +1,7 @@
-use super::{App, Draft, Focus, Post, REACTIONS, clean, i18n::t, photo, quote, theme::Palette};
+use super::{
+    App, Chat, Draft, Focus, Post, REACTIONS, clean, folders::Kind, i18n::t, photo, quote,
+    theme::Palette,
+};
 use ratatui::{
     prelude::*,
     widgets::{Block, BorderType, Clear, Paragraph, Wrap},
@@ -245,8 +248,20 @@ impl App {
                 Focus::Write => t.hint_write,
             }
         };
+        let mut footer = pad(footer, 1);
+        if let Some(undo) = self.undoable() {
+            let hint = Line::from(vec![
+                "Ctrl+Z".fg(pal().blue).bold(),
+                format!(" {} · {}   ", t.hint_undo, cut(&undo.title, 24)).fg(pal().mint),
+            ]);
+            let [left, rest] =
+                Layout::horizontal([Constraint::Length(hint.width() as u16), Constraint::Min(0)])
+                    .areas(footer);
+            f.render_widget(hint, left);
+            footer = rest;
+        }
         if !self.status.is_empty() {
-            f.render_widget(clean(&self.status).fg(pal().amber), pad(footer, 1))
+            f.render_widget(clean(&self.status).fg(pal().amber), footer)
         } else {
             let hints = help
                 .split("   ")
@@ -258,7 +273,7 @@ impl App {
                     ]
                 })
                 .collect::<Vec<_>>();
-            f.render_widget(Line::from(hints), pad(footer, 1));
+            f.render_widget(Line::from(hints), footer);
         }
     }
 
@@ -281,18 +296,24 @@ impl App {
         } else {
             pal().dim
         });
+        let label = if self.markdown {
+            t().preview
+        } else {
+            t().editor
+        };
+        let taken = label.chars().count() + count.width() + 6;
+        let mut title = vec![label.fg(pal().blue).bold(), "→ ".fg(pal().blue)];
+        title.extend(who(
+            &self.chats[i],
+            w.saturating_sub(taken as u16),
+            pal().text,
+            pal().amber,
+        ));
+        title.push(" ".into());
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(pal().blue))
-            .title(
-                if self.markdown {
-                    t().preview
-                } else {
-                    t().editor
-                }
-                .fg(pal().blue)
-                .bold(),
-            )
+            .title(Line::from(title))
             .title_top(Line::from(count).right_aligned())
             .bg(pal().active)
             .fg(pal().text);
@@ -350,8 +371,15 @@ impl App {
     /// Confirmation over `area` naming the destination and the forwarded message.
     fn draw_forward(&self, f: &mut Frame, area: Rect) {
         let Some(forward) = &self.forward else { return };
-        let Some((_, title)) = &forward.to else {
+        let Some((to, title)) = &forward.to else {
             return;
+        };
+        // A list refresh may have dropped the destination, its pinned title still shows.
+        let chat = self.chats.iter().find(|c| c.peer.id == to.id);
+        let accent = if chat.is_some_and(|c| !kind(c).is_empty()) {
+            pal().amber
+        } else {
+            pal().blue
         };
         let (w, h) = (area.width.min(64), area.height.min(6));
         let popup = Rect::new(
@@ -362,8 +390,8 @@ impl App {
         );
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(pal().blue))
-            .title(t().forward_title.fg(pal().blue).bold())
+            .border_style(Style::new().fg(accent))
+            .title(t().forward_title.fg(accent).bold())
             .bg(pal().active)
             .fg(pal().text);
         let inner = pad(block.inner(popup), 1);
@@ -373,11 +401,16 @@ impl App {
             .width()
             .max(Span::raw(t().forward_message).width());
         let label = |s: &str| format!("{s:<width$}  ").fg(pal().dim);
+        let mut dest = vec![label(t().forward_dest)];
+        match chat {
+            Some(chat) => {
+                let room = inner.width.saturating_sub(width as u16 + 2);
+                dest.extend(who(chat, room, pal().text, pal().amber))
+            }
+            None => dest.push(clean(title).fg(pal().text).bold()),
+        }
         let lines = vec![
-            Line::from(vec![
-                label(t().forward_dest),
-                clean(title).fg(pal().blue).bold(),
-            ]),
+            Line::from(dest),
             Line::from(vec![
                 label(t().forward_message),
                 clean(&forward.snippet).into(),
@@ -463,6 +496,10 @@ impl App {
             } else {
                 "   ".into()
             }];
+            let chat = (!picker.folders).then(|| &self.chats[hit.index]);
+            if let Some(chat) = chat {
+                spans.extend([tag(chat), " ".into()])
+            }
             spans.extend(title.graphemes(true).enumerate().map(|(i, g)| {
                 if hit.positions.binary_search(&(i as u32)).is_ok() {
                     g.fg(pal().mint).bold()
@@ -472,6 +509,9 @@ impl App {
             }));
             if picker.folders && hit.index == self.folder {
                 spans.push(" ✓".fg(pal().mint))
+            }
+            if let Some(kind) = chat.map(kind).filter(|k| !k.is_empty()) {
+                spans.push(format!(" · {kind}").fg(pal().dim))
             }
             if unread > 0 {
                 spans.push(format!("  {unread}").fg(pal().blue))
@@ -514,7 +554,8 @@ impl App {
             return;
         }
         let chat = &self.chats[index];
-        f.render_widget(chat.title.as_str().bold().fg(pal().blue), row(content, 0));
+        let title = who(chat, content.width, pal().blue, pal().amber);
+        f.render_widget(Line::from(title), row(content, 0));
         if content.height < 3 {
             return;
         }
@@ -593,7 +634,9 @@ impl App {
                 .as_ref()
                 .map(|p| date(p.date, today, t().short_date))
                 .unwrap_or_default();
-            let top = pad(row(item, 0), 2);
+            let [badge, top] = Layout::horizontal([Constraint::Length(3), Constraint::Min(0)])
+                .areas(pad(row(item, 0), 2));
+            f.render_widget(tag(chat), badge);
             let [title, stamp] =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(top);
             let mut name = Vec::new();
@@ -603,6 +646,9 @@ impl App {
                 name.extend(["!".fg(pal().amber).bold(), " ".into()])
             }
             name.push(chat.title.as_str().bold());
+            if !kind(chat).is_empty() {
+                name.push(format!(" · {}", kind(chat)).fg(muted))
+            }
             f.render_widget(Line::from(name), title);
             f.render_widget(Line::from(time).right_aligned().fg(muted), stamp);
             if item.height < 2 {
@@ -619,7 +665,7 @@ impl App {
                 Constraint::Min(0),
                 Constraint::Length(badge.chars().count() as u16),
             ])
-            .areas(pad(row(item, 1), 2));
+            .areas(Rect::new(top.x, top.y + 1, top.width, 1));
             if !badge.is_empty() {
                 f.render_widget(badge.fg(pal().base).bg(pal().blue).bold(), badge_area)
             }
@@ -770,13 +816,8 @@ impl App {
             spans.extend(chips.drain(first..));
             f.render_widget(Line::from(spans), area);
         }
-        let mut title =
-            vec![
-                chat.title
-                    .as_str()
-                    .bold()
-                    .fg(if focused { pal().blue } else { pal().text }),
-            ];
+        let accent = if focused { pal().blue } else { pal().text };
+        let mut title = who(chat, r.width.saturating_sub(4), accent, pal().amber);
         if chat.mentioned() {
             title.extend([
                 "  ".into(),
@@ -793,6 +834,14 @@ impl App {
         f.render_widget(Line::from(title), pad(row(head, 1), 2));
         let read_out = chat.private().then_some(chat.read_out);
         let field = pad(input, 2).inner(Margin::new(0, if input.height > 2 { 1 } else { 0 }));
+        // The recipient stays next to the text, the row is blank padding otherwise.
+        if input.height > 2 {
+            let area = pad(input, 3);
+            let mut to = vec!["→ ".fg(pal().blue)];
+            let color = if writing { pal().text } else { pal().dim };
+            to.extend(who(chat, area.width.saturating_sub(2), color, pal().amber));
+            f.render_widget(Line::from(to), row(area, 0));
+        }
         fill(f, field, if writing { pal().active } else { pal().panel });
         f.render_widget(" ›".fg(pal().blue), field);
         let text = pad(field, 3);
@@ -1008,6 +1057,77 @@ fn bubble(
     let msg = Paragraph::new(lines).wrap(Wrap { trim: false });
     let h = msg.line_count(w) as u16 + if post.forward.is_some() { 2 } else { 0 };
     (msg, w + 2, h)
+}
+
+/// Two cells telling chats apart: initials on a color fixed by the chat id.
+fn tag(chat: &Chat) -> Span<'static> {
+    let words: Vec<&str> = (chat.title.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut initials: String = match words[..] {
+        [] => "?".into(),
+        [word] => word.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    initials = initials.to_uppercase();
+    while Span::raw(initials.as_str()).width() > 2 {
+        initials.pop();
+    }
+    let tags = pal().tags;
+    let id = chat.peer.id.bot_api_dialog_id_unchecked().unsigned_abs();
+    let color = tags[(id % tags.len() as u64) as usize];
+    format!(
+        "{initials:<0$}",
+        initials.chars().count() + 2 - Span::raw(initials.as_str()).width()
+    )
+    .fg(pal().base)
+    .bg(color)
+    .bold()
+}
+
+fn kind(chat: &Chat) -> &'static str {
+    match chat.info.kind {
+        Kind::Group => t().group,
+        Kind::Channel => t().channel,
+        Kind::Bot => t().bot,
+        Kind::Contact | Kind::Private => "",
+    }
+}
+
+/// Tag, title and kind in `width`. A long title is cut, so the kind always shows.
+fn who(chat: &Chat, width: u16, title: Color, kind_color: Color) -> Vec<Span<'static>> {
+    let mut suffix = kind(chat).to_owned();
+    if !suffix.is_empty() {
+        suffix.insert_str(0, " · ")
+    }
+    let room = usize::from(width).saturating_sub(3 + Span::raw(suffix.as_str()).width());
+    vec![
+        tag(chat),
+        " ".into(),
+        cut(&chat.title, room).fg(title).bold(),
+        suffix.fg(kind_color),
+    ]
+}
+
+/// `text` in at most `width` cells, with an ellipsis when cut.
+fn cut(text: &str, width: usize) -> String {
+    let text = clean(text);
+    if Span::raw(text.as_str()).width() <= width {
+        return text;
+    }
+    let mut out = String::new();
+    let mut used = 1;
+    for g in text.graphemes(true) {
+        used += Span::raw(g).width();
+        if used > width {
+            break;
+        }
+        out.push_str(g);
+    }
+    if width > 0 {
+        out.push('…')
+    }
+    out
 }
 
 /// The attached photo: its file name, then the folder dimmed.
@@ -3118,7 +3238,7 @@ mod tests {
         assert_eq!(app.chats[hit].draft.text, "текст");
 
         let screen = render(&mut app, 100, 24);
-        assert!(screen.contains("Пересылка") && screen.contains("Куда  Книжный клуб"));
+        assert!(screen.contains("Пересылка") && screen.contains("Куда  КК Книжный клуб · группа"));
         assert!(screen.contains("Что   Анна: Поедем сегодня"));
         assert!(screen.contains("F2 переслать") && screen.contains("FORWARD"));
 
@@ -3257,6 +3377,106 @@ mod tests {
         app.posts = Some(vec![post("Анна", "x")]);
         app.key(&client, K::Char('v')).await.unwrap();
         assert!(app.marked.len() == 100 && app.status.contains("100"));
+    }
+
+    #[test]
+    fn recipient_is_named_next_to_the_text() {
+        let mut app = forward_fixture();
+        app.chats[0].title = "Очень длинное название рабочей группы ".repeat(4);
+        app.chats[0].info.kind = Kind::Group;
+        app.focus = Focus::Write;
+        for (w, h) in [(120, 30), (60, 20)] {
+            let screen = render(&mut app, w, h);
+            let input = screen.lines().find(|l| l.contains("→ ОД Очень")).unwrap();
+            assert!(input.contains("… · группа"), "{input}");
+        }
+        app.editor = true;
+        let screen = render(&mut app, 100, 30);
+        let title = screen.lines().find(|l| l.contains(" Редактор ")).unwrap();
+        assert!(title.contains("→ ОД Очень") && title.contains("… · группа"));
+        assert!(title.contains("/4096"), "{title}");
+    }
+
+    #[test]
+    fn tags_fill_two_cells() {
+        let mut app = fixture();
+        let chat = &mut app.chats[0];
+        for (title, shown) in [
+            ("Анна Зорина", "АЗ"),
+            ("лев", "ЛЕ"),
+            ("Q", "Q "),
+            ("🔥 rust-news", "RN"),
+            ("日本語", "日"),
+            ("🔥", "? "),
+        ] {
+            chat.title = title.into();
+            assert_eq!(tag(chat).content, shown);
+            assert_eq!(tag(chat).width(), 2);
+        }
+        // The color follows the chat, not its title.
+        let color = tag(chat).style.bg;
+        chat.title = "Другое".into();
+        assert_eq!(tag(chat).style.bg, color);
+        assert_ne!(tag(&app.chats[1]).style.bg, color);
+    }
+
+    #[tokio::test]
+    async fn undo_takes_back_the_sent_message() {
+        use crate::{K, UNDO, UNSEND, Undo, ctrl_key};
+        use tokio::time::Instant;
+        let client = test_client();
+        let mut app = forward_fixture();
+        app.focus = Focus::History;
+        app.chats[0].draft = Draft::default();
+        let peer = app.chats[0].peer;
+        let undo = |ids, text: &str| {
+            let mut draft = Draft::default();
+            draft.insert(text);
+            Some(Undo {
+                peer,
+                ids,
+                title: "Анна Зорина".into(),
+                draft: Some(draft),
+                until: Instant::now() + UNDO,
+            })
+        };
+        app.undo = undo(vec![4], "не туда");
+        assert!(render(&mut app, 120, 30).contains("Ctrl+Z отменить · Анна Зорина"));
+        for c in ['z', 'я'] {
+            assert!(ctrl_key(Focus::History, K::Char(c)) == UNSEND);
+            assert!(ctrl_key(Focus::Write, K::Char(c)) == K::Null);
+            // The next message typed too early must not delete the sent one.
+            let key = app.normal_key(K::Char(c));
+            app.key(&client, key).await.unwrap();
+            assert!(app.undo.is_some() && app.posts.as_ref().unwrap().len() == 4);
+        }
+
+        app.focus = Focus::Write;
+        assert!(app.undoable().is_none());
+        app.focus = Focus::History;
+
+        // A failed deletion changes nothing on screen and can be repeated.
+        let e = app.undone(Err(grammers_client::InvocationError::Dropped("test")));
+        assert!(e.unwrap_err().to_string().contains("проверьте чат"));
+        assert!(app.undoable().is_some() && app.posts.as_ref().unwrap().len() == 4);
+
+        // Success drops the message, keeps the selection and returns the text.
+        app.undone(Ok(1)).unwrap();
+        let ids: Vec<_> = app.posts.iter().flatten().map(|p| p.id).collect();
+        assert_eq!((ids, app.selected), (vec![3, 2, 1], 1));
+        assert_eq!(app.chats[0].draft.text, "не туда");
+        assert!(app.undo.is_none() && app.repoll && app.stale);
+
+        // A newer draft is never replaced.
+        app.undo = undo(vec![3], "старый");
+        app.undone(Ok(1)).unwrap();
+        assert_eq!(app.chats[0].draft.text, "не туда");
+
+        // After the deadline the key does nothing.
+        app.undo = undo(vec![2], "x");
+        app.undo.as_mut().unwrap().until = Instant::now();
+        app.key(&client, UNSEND).await.unwrap();
+        assert_eq!(app.posts.as_ref().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -3421,7 +3641,9 @@ mod tests {
         confirm(&mut app, 3);
         app.status.clear();
         let screen = render(&mut app, 100, 24);
-        assert!(screen.contains(" Forward ") && screen.contains("To       Книжный клуб"));
+        assert!(
+            screen.contains(" Forward ") && screen.contains("To       КК Книжный клуб · group")
+        );
         assert!(screen.contains("F2 forward") && screen.contains("Esc cancel"));
         app.forward.as_mut().unwrap().to = None;
         app.focus = Focus::Search;

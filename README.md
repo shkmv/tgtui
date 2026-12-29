@@ -65,6 +65,7 @@ The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=r
 | i, then F2 or Ctrl+Enter | Write and send; Enter only starts a new line |
 | Ctrl+E / Ctrl+O / Ctrl+V | Large editor, attach a photo, paste text or an image |
 | R / F / e / y / v | Reply, forward, react, copy, select several |
+| Ctrl+Z | Delete the message you just sent or forwarded, for everyone (10 seconds) |
 | s | Chat summary |
 | Esc / q | Back, quit |
 
