@@ -26,6 +26,7 @@ use grammers_session::{
     updates::UpdatesLike,
 };
 use i18n::t;
+use picker::Search;
 use ratatui::DefaultTerminal;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -1127,6 +1128,29 @@ enum Load {
     Open,
     Latest,
     After(i32),
+    /// The page around one message, opened from the search.
+    Around(i32),
+}
+
+/// Pause in typing before the messages are searched, and the shortest query for it.
+const SEARCH_PAUSE: Duration = Duration::from_millis(350);
+const SEARCH_MIN: usize = 3;
+
+/// A chat and its message that matches the search.
+type Found = (PeerId, Post);
+
+/// Newest message of each chat that matches `query`, newest first.
+// shortcut: only the first 100 matches are grouped, load more pages if frequent words need it.
+async fn search_messages(client: Client, query: String) -> Result<Vec<Found>> {
+    let mut iter = client.search_all_messages().query(&query).limit(100);
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    while let Some(m) = iter.next().await? {
+        if seen.insert(m.peer_id()) {
+            found.push((m.peer_id(), m.into()))
+        }
+    }
+    Ok(found)
 }
 
 struct Batch {
@@ -1155,7 +1179,7 @@ async fn history(
 ) -> Result<Batch> {
     let mut posts: Vec<Post> = Vec::new();
     let mut after = match load {
-        Load::After(id) => Some(id),
+        Load::After(id) | Load::Around(id) => Some(id),
         Load::Open if unread >= PAGE as i32 => Some(read_until),
         _ => None,
     };
@@ -1170,6 +1194,11 @@ async fn history(
         }
     }
     let mut more = false;
+    let page = if matches!(load, Load::Around(_)) {
+        PAGE / 2
+    } else {
+        PAGE
+    };
     if let Some(id) = after {
         let mut iter = client.iter_messages(peer).offset_id(id).reverse(true);
         posts.clear();
@@ -1177,7 +1206,7 @@ async fn history(
             if m.id() <= id || (load == Load::Open && posts.is_empty() && m.outgoing()) {
                 continue;
             }
-            if posts.len() == PAGE {
+            if posts.len() == page {
                 more = true;
                 break;
             }
@@ -1186,6 +1215,12 @@ async fn history(
         posts.reverse();
         if posts.is_empty() && load == Load::Open {
             posts = latest(&client, peer).await?;
+        }
+        if let Load::Around(id) = load {
+            let mut iter = client.iter_messages(peer).offset_id(id + 1).limit(page);
+            while let Some(m) = iter.next().await? {
+                posts.push(m.into())
+            }
         }
     }
     let mut ids: Vec<_> = posts
@@ -1320,6 +1355,14 @@ struct App {
     posts: Option<Vec<Post>>,
     load: Load,
     unread_id: Option<i32>,
+    /// Found message to open the next chat at.
+    target: Option<i32>,
+    /// The history was opened at a found message, so what is on screen is not read in order
+    /// and nothing is marked read until the user reaches the end.
+    peek: bool,
+    /// The running search in messages with its query, and when to start the next one.
+    search: Option<(String, tokio::task::JoinHandle<Result<Vec<Found>>>)>,
+    search_at: Option<Instant>,
     selected: usize,
     /// Messages of the open chat marked for copying or forwarding, oldest first. Kept whole,
     /// so marks outlive the loaded page.
@@ -1649,6 +1692,9 @@ impl App {
         Some((chat.peer.id, chat.read_until, chat.unread))
     }
     fn visible_receipt(&self, end: usize) -> Option<Receipt> {
+        if self.peek {
+            return None;
+        }
         let chat = &self.chats[self.index()?];
         let posts = self.posts.as_ref()?;
         let incoming = |p: &&Post| !p.out && p.id > chat.read_until;
@@ -1729,6 +1775,11 @@ impl App {
                 self.unread_id = Some(batch.posts[pos].id);
                 self.selected = pos;
             }
+        }
+        if let Load::Around(id) = self.load {
+            // The found message may be deleted by now, then the one before it stands in.
+            let last = batch.posts.len().saturating_sub(1);
+            self.selected = (batch.posts.iter().position(|p| p.id <= id)).unwrap_or(last);
         }
         if matches!(self.load, Load::After(_))
             && let Some(previous) = self.posts.take()
@@ -1961,12 +2012,14 @@ impl App {
         // The folder may still hold the previous chat only because it was open.
         self.dirty = true;
         self.unread_id = None;
-        self.jump(Load::Open);
+        let load = self.target.take().map_or(Load::Open, Load::Around);
+        self.jump(load);
     }
     fn jump(&mut self, load: Load) {
         // The picker's message leaves the screen with the history.
         self.react = None;
         self.load = load;
+        self.peek = matches!(load, Load::Around(_));
         self.posts = None;
         self.selected = 0;
         self.bottom = 0;
@@ -1998,18 +2051,22 @@ impl App {
         self.dirty = false;
     }
     /// The search hit as a peer or folder id, which survive a rebuild of the lists.
-    fn picked(&self) -> (Option<PeerId>, Option<i32>) {
+    fn picked(&self) -> (Option<PeerId>, Option<i32>, bool) {
         let hit = self
             .picker
             .current()
             .filter(|_| self.focus == Focus::Search);
         if self.picker.folders {
-            (None, hit.map(|h| self.folders[h.index].id))
+            (None, hit.map(|h| self.folders[h.index].id), false)
         } else {
-            (hit.map(|h| self.chats[h.index].peer.id), None)
+            (
+                hit.map(|h| self.chats[h.index].peer.id),
+                None,
+                hit.is_some_and(|h| h.post.is_some()),
+            )
         }
     }
-    fn refresh_picker(&mut self, (peer, folder): (Option<PeerId>, Option<i32>)) {
+    fn refresh_picker(&mut self, (peer, folder, message): (Option<PeerId>, Option<i32>, bool)) {
         if self.focus != Focus::Search {
             return;
         }
@@ -2019,10 +2076,42 @@ impl App {
                 if self.picker.folders {
                     Some(self.folders[hit.index].id) == folder
                 } else {
-                    Some(self.chats[hit.index].peer.id) == peer
+                    Some(self.chats[hit.index].peer.id) == peer && hit.post.is_some() == message
                 }
             })
             .unwrap_or(0);
+    }
+    /// What to look for in messages right now. A forward picks its destination by title only.
+    fn wanted(&self) -> Option<String> {
+        let query = self.picker.query.text.trim();
+        let on = self.focus == Focus::Search && !self.picker.folders && self.forward.is_none();
+        (on && query.chars().count() >= SEARCH_MIN).then(|| query.to_owned())
+    }
+    /// The query changed: its messages are searched after a pause in typing.
+    fn search_later(&mut self) {
+        if let Some((_, job)) = self.search.take() {
+            job.abort()
+        }
+        let wanted = self.wanted().is_some();
+        self.search_at = wanted.then(|| Instant::now() + SEARCH_PAUSE);
+        if wanted {
+            self.picker.search = Search::Running
+        }
+    }
+    /// Shows the answer for `query` unless the user typed on or left the search.
+    fn searched(&mut self, query: &str, result: Result<Vec<Found>>) {
+        if self.wanted().as_deref() != Some(query) {
+            return;
+        }
+        let picked = self.picked();
+        self.picker.search = match result {
+            Ok(found) => {
+                self.picker.found = found;
+                Search::Done
+            }
+            Err(_) => Search::Failed,
+        };
+        self.refresh_picker(picked);
     }
     fn set_chats(&mut self, chats: Vec<Chat>) {
         let open = self.index().map(|i| self.chats[i].peer.id);
@@ -2190,6 +2279,9 @@ impl App {
             (true, K::Down) | (false, K::Up) => *pos = (*pos + 1).min(last),
             (true, K::Up) | (false, K::Down) => *pos = pos.saturating_sub(1),
             _ => return,
+        }
+        if !list && self.selected == 0 && self.load == Load::Latest {
+            self.peek = false
         }
         self.scroll = 0;
     }
@@ -2389,10 +2481,22 @@ impl App {
                     } else if self.picker.folders {
                         self.switch_folder(i);
                     } else {
+                        let post = self.picker.post().map(|p| p.id);
                         self.open_chat(i);
+                        match post {
+                            Some(id) if index == Some(i) => self.jump(Load::Around(id)),
+                            // The run loop reopens the history once it sees the new chat.
+                            _ => self.target = post,
+                        }
                     }
                 }
-                _ => self.picker.key(key, &self.chats, &self.folders),
+                _ => {
+                    let len = self.picker.query.text.len();
+                    self.picker.key(key, &self.chats, &self.folders);
+                    if len != self.picker.query.text.len() {
+                        self.search_later()
+                    }
+                }
             },
             Focus::Chats => match key {
                 K::Enter | K::Right | K::Tab if index.is_some() => self.focus = Focus::History,
@@ -2545,7 +2649,9 @@ impl App {
             }
             Focus::Search => {
                 self.picker.query.insert(&clean(&text));
+                self.picker.forget();
                 self.picker.update(&self.chats, &self.folders);
+                self.search_later();
             }
             _ => {}
         }
@@ -2608,6 +2714,7 @@ impl App {
             self.posts = None
         }
         self.load = Load::Latest;
+        self.peek = false;
         let posts = self.posts.get_or_insert_default();
         posts.insert(0, sent.into());
         posts.truncate(PAGE);
@@ -2695,6 +2802,25 @@ impl App {
                 }
                 if self.undo.as_ref().is_some_and(|u| now >= u.until) {
                     self.undo = None;
+                    continue 'draw;
+                }
+                if self.search_at.is_some_and(|at| now >= at) {
+                    self.search_at = None;
+                    if let Some(query) = self.wanted() {
+                        let request = search_messages(client.clone(), query.clone());
+                        let job = tokio::spawn(async move {
+                            timeout(Duration::from_secs(20), request).await?
+                        });
+                        self.search = Some((query, job));
+                    }
+                }
+                if self
+                    .search
+                    .as_ref()
+                    .is_some_and(|(_, job)| job.is_finished())
+                {
+                    let (query, job) = self.search.take().unwrap();
+                    self.searched(&query, job.await?);
                     continue 'draw;
                 }
                 if self.expire_typing(now) {

@@ -1,6 +1,6 @@
 use super::{
-    App, Chat, Draft, Focus, Post, REACTIONS, clean, folders::Kind, i18n::t, photo, quote,
-    theme::Palette,
+    App, Chat, Draft, Focus, Post, REACTIONS, clean, folders::Kind, i18n::t, photo, picker::Search,
+    quote, theme::Palette,
 };
 use ratatui::{
     prelude::*,
@@ -442,7 +442,7 @@ impl App {
         };
         let count = format!(
             " {} / {}{} ",
-            picker.hits.len(),
+            picker.hits.iter().filter(|h| h.post.is_none()).count(),
             total,
             if self.more.is_some() { "…" } else { "" }
         );
@@ -471,14 +471,39 @@ impl App {
         let gap = if inner.height > 5 { 2 } else { 1 };
         let rows = usize::from(inner.height - gap);
         if picker.hits.is_empty() {
-            f.render_widget(t().no_matches.fg(pal().dim), row(inner, gap));
+            let label = match picker.search {
+                Search::Running => format!(" {}", t().searching),
+                Search::Failed => format!(" {}", t().search_failed),
+                Search::Off | Search::Done => t().no_matches.into(),
+            };
+            f.render_widget(label.fg(pal().dim), row(inner, gap));
             return;
         }
-        let start = picker
-            .selected
+        // `None` is the heading between the chats found by title and by messages.
+        let mut list: Vec<_> = (0..picker.hits.len()).map(Some).collect();
+        let titles = picker.hits.iter().filter(|h| h.post.is_none()).count();
+        let heading = match picker.search {
+            Search::Off => "",
+            Search::Running => t().searching,
+            Search::Failed => t().search_failed,
+            Search::Done if titles == list.len() => t().search_none,
+            Search::Done => t().in_messages,
+        };
+        if !heading.is_empty() {
+            list.insert(titles, None)
+        }
+        let at = list.iter().position(|n| *n == Some(picker.selected));
+        let start = at
+            .unwrap_or(0)
             .saturating_sub(rows / 2)
-            .min(picker.hits.len().saturating_sub(rows));
-        for (n, hit) in picker.hits.iter().skip(start).take(rows).enumerate() {
+            .min(list.len().saturating_sub(rows));
+        for (y, n) in list.into_iter().skip(start).take(rows).enumerate() {
+            let line = row(inner, gap + y as u16);
+            let Some(n) = n else {
+                f.render_widget(heading.fg(pal().dim).italic(), pad(line, 1));
+                continue;
+            };
+            let hit = &picker.hits[n];
             let (title, unread) = if picker.folders {
                 let folder = &self.folders[hit.index];
                 (&folder.title, folder.unread)
@@ -486,8 +511,7 @@ impl App {
                 let chat = &self.chats[hit.index];
                 (&chat.title, chat.unread.max(0) as usize)
             };
-            let line = row(inner, gap + n as u16);
-            let active = start + n == picker.selected;
+            let active = n == picker.selected;
             if active {
                 fill(f, line, pal().active)
             }
@@ -499,6 +523,16 @@ impl App {
             let chat = (!picker.folders).then(|| &self.chats[hit.index]);
             if let Some(chat) = chat {
                 spans.extend([tag(chat), " ".into()])
+            }
+            if let Some(post) = hit.post {
+                let post = &picker.found[post].1;
+                let title = cut(title, usize::from(line.width) / 3);
+                let stamp = date(post.date, jiff::Zoned::now().date(), t().short_date);
+                spans.push(title.fg(pal().text));
+                spans.push(format!("  {stamp}  ").fg(pal().dim));
+                spans.extend(snippet(&post.text, &picker.query.text));
+                f.render_widget(Line::from(spans), line);
+                continue;
             }
             spans.extend(title.graphemes(true).enumerate().map(|(i, g)| {
                 if hit.positions.binary_search(&(i as u32)).is_ok() {
@@ -528,6 +562,8 @@ impl App {
             .title(
                 if picker.folders {
                     t().chats
+                } else if picker.post().is_some() {
+                    t().found_message
                 } else {
                     t().last_message
                 }
@@ -559,7 +595,7 @@ impl App {
         if content.height < 3 {
             return;
         }
-        let Some(post) = &chat.last else {
+        let Some(post) = picker.post().or(chat.last.as_ref()) else {
             return center(f, content, t().no_messages);
         };
         let stamp = date(post.date, jiff::Zoned::now().date(), t().short_date);
@@ -1106,6 +1142,41 @@ fn who(chat: &Chat, width: u16, title: Color, kind_color: Color) -> Vec<Span<'st
         " ".into(),
         cut(&chat.title, room).fg(title).bold(),
         suffix.fg(kind_color),
+    ]
+}
+
+/// Byte range of the first word of `query` found in `text`, whatever the case.
+fn matched(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    query.split_whitespace().find_map(|word| {
+        let word = word.to_lowercase();
+        text.char_indices().find_map(|(start, _)| {
+            let mut rest = word.as_str();
+            for (i, c) in text[start..].char_indices() {
+                rest = rest.strip_prefix(c.to_lowercase().collect::<String>().as_str())?;
+                if rest.is_empty() {
+                    return Some(start..start + i + c.len_utf8());
+                }
+            }
+            None
+        })
+    })
+}
+
+/// One line of `text` with the match highlighted near its start. Telegram also finds other
+/// forms of a word, then the text shows from the beginning.
+fn snippet(text: &str, query: &str) -> Vec<Span<'static>> {
+    const BEFORE: usize = 12;
+    let text = clean(text);
+    let Some(found) = matched(&text, query) else {
+        return vec![text.fg(pal().dim)];
+    };
+    let head = &text[..found.start];
+    let from = (head.grapheme_indices(true).rev().nth(BEFORE)).map_or(0, |(i, _)| i);
+    let dots = if from > 0 { "…" } else { "" };
+    vec![
+        format!("{dots}{}", &head[from..]).fg(pal().dim),
+        text[found.clone()].to_owned().fg(pal().mint).bold(),
+        text[found.end..].to_owned().fg(pal().dim),
     ]
 }
 
@@ -2533,6 +2604,8 @@ mod tests {
         assert!(render(&mut app, 30, 8).contains("Книжный клуб"));
         app.key(&client, K::Char('z')).await.unwrap();
         app.key(&client, K::Enter).await.unwrap();
+        assert!(render(&mut app, 36, 10).contains("Поиск в сообщениях"));
+        app.searched("КНКЛz", Ok(Vec::new()));
         assert!(render(&mut app, 36, 10).contains("Нет совпадений"));
         app.key(&client, K::Esc).await.unwrap();
         assert!(app.focus == Focus::History);
@@ -2543,6 +2616,141 @@ mod tests {
         app.key(&client, K::Enter).await.unwrap();
         assert_eq!(app.index(), Some(4));
         assert!(app.focus == Focus::History);
+    }
+
+    #[tokio::test]
+    async fn message_search_opens_the_found_message() {
+        use crate::{Batch, K, Load};
+        let client = test_client();
+        let mut app = fixture();
+        app.focus = Focus::History;
+        app.chats[0].read_until = 100;
+        app.chats[0].unread = 5;
+        let found = |app: &App| {
+            vec![
+                (
+                    app.chats[3].peer.id,
+                    Post {
+                        id: 70,
+                        ..post("Вера", "Не забудьте, что в субботу поход, берём палатку")
+                    },
+                ),
+                (
+                    app.chats[0].peer.id,
+                    Post {
+                        id: 60,
+                        ..post("Анна", "Палатку взяла")
+                    },
+                ),
+                (PeerId::user(999).unwrap(), post("Кто-то", "палатку")),
+            ]
+        };
+        app.key(&client, K::Char('/')).await.unwrap();
+        for c in "па".chars() {
+            app.key(&client, K::Char(c)).await.unwrap();
+        }
+        assert!(app.search_at.is_none(), "too short");
+        for c in "латку".chars() {
+            app.key(&client, K::Char(c)).await.unwrap();
+        }
+        assert!(app.search_at.is_some());
+        assert!(render(&mut app, 120, 20).contains("Поиск в сообщениях…"));
+        // The answer to an older query is dropped.
+        let old = found(&app);
+        app.searched("палат", Ok(old));
+        assert!(app.picker.hits.is_empty());
+
+        // Known chats are listed under the heading, each with the matching text.
+        let hits = found(&app);
+        app.searched("палатку", Ok(hits));
+        assert_eq!(app.picker.hits.len(), 2);
+        let screen = render(&mut app, 160, 20);
+        println!("{screen}");
+        assert!(screen.contains("В сообщениях") && screen.contains("Найденное сообщение"));
+        assert!(screen.contains("КК Книжный клуб") && screen.contains("…"));
+        for (w, h) in [(120, 20), (40, 8), (20, 5)] {
+            render(&mut app, w, h);
+        }
+        // A list refresh keeps the selected message.
+        app.key(&client, K::Down).await.unwrap();
+        app.update_folders();
+        assert_eq!(app.picker.post().map(|p| p.id), Some(60));
+
+        // In the open chat the history jumps, and nothing around it is marked read.
+        app.key(&client, K::Enter).await.unwrap();
+        assert!(app.focus == Focus::History && app.load == Load::Around(60));
+        let page = |ids: std::ops::RangeInclusive<i32>| -> Vec<_> {
+            (ids.rev())
+                .map(|id| Post {
+                    id,
+                    ..post("Анна", &format!("Текст {id}"))
+                })
+                .collect()
+        };
+        // Message 60 itself is gone, the one before it is selected.
+        let mut posts = page(36..=85);
+        posts.retain(|p| p.id != 60);
+        app.apply_history(Batch {
+            posts,
+            more: true,
+            emoji: Default::default(),
+        });
+        assert_eq!(app.posts.as_ref().unwrap()[app.selected].id, 59);
+        assert!(app.load == Load::After(85));
+        app.selected = 0;
+        app.apply_history(Batch {
+            posts: page(86..=105),
+            more: false,
+            emoji: Default::default(),
+        });
+        render(&mut app, 120, 20);
+        app.selected = 1;
+        render(&mut app, 120, 20);
+        assert!(app.receipt.is_none() && app.peek);
+        // Coming to the end by hand reads the chat as usual.
+        app.navigate(K::Down);
+        render(&mut app, 120, 20);
+        assert_eq!(app.receipt.as_ref().map(|r| r.max_id), Some(105));
+
+        // Another chat gets the message through the reopening in the run loop.
+        app.key(&client, K::Char('/')).await.unwrap();
+        app.paste("палатку");
+        let hits = found(&app);
+        app.searched("палатку", Ok(hits));
+        let old = app.chat_position();
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.index(), Some(3));
+        app.reopen(old);
+        assert!(app.load == Load::Around(70) && app.target.is_none() && app.peek);
+        app.reopen(None);
+        assert!(app.load == Load::Open && !app.peek);
+
+        // A forward picks its destination by title only, folders have no messages.
+        app.key(&client, K::Char('f')).await.unwrap();
+        app.paste("палатку");
+        assert!(app.search_at.is_none() && app.wanted().is_none());
+        app.key(&client, K::Esc).await.unwrap();
+        app.focus = Focus::History;
+        app.posts = Some(page(1..=3));
+        app.key(&client, K::Char('F')).await.unwrap();
+        app.paste("палатку");
+        assert!(app.forward.is_some() && app.search_at.is_none());
+    }
+
+    #[test]
+    fn matches_inside_text() {
+        let found = |text: &'static str, query| matched(text, query).map(|r| &text[r]);
+        assert_eq!(found("Берём ПАЛАТКУ!", "палатку"), Some("ПАЛАТКУ"));
+        assert_eq!(found("аab", "ab"), Some("ab"));
+        assert_eq!(found("второе слово", "нет слово"), Some("слово"));
+        assert_eq!(found("палатка", "палатку"), None);
+        assert_eq!(found("", "x"), None);
+        let text = |s: Vec<Span>| s.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert_eq!(text(snippet("a\nb", "b")), "a b");
+        assert_eq!(
+            text(snippet("0123456789 0123456789 слово и", "слово")),
+            "…9 0123456789 слово и"
+        );
     }
 
     fn incoming(app: &App, chat: usize, id: i32) -> crate::Live {

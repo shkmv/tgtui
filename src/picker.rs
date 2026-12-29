@@ -1,4 +1,4 @@
-use crate::{Chat, Draft, Focus, K, folders::Folder};
+use crate::{Chat, Draft, Focus, Found, K, Post, folders::Folder};
 use nucleo_matcher::{
     Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
@@ -7,7 +7,19 @@ use nucleo_matcher::{
 pub struct Hit {
     pub index: usize,
     pub positions: Vec<u32>,
+    /// Index in `Picker::found` when the chat was found by a message, not by its title.
+    pub post: Option<usize>,
     score: u32,
+}
+
+/// State of the search in messages for the current query.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    #[default]
+    Off,
+    Running,
+    Done,
+    Failed,
 }
 
 #[derive(Default)]
@@ -17,6 +29,9 @@ pub struct Picker {
     pub query: Draft,
     pub hits: Vec<Hit>,
     pub selected: usize,
+    /// The newest found message of each chat, newest first.
+    pub found: Vec<Found>,
+    pub search: Search,
     matcher: Matcher,
 }
 
@@ -25,7 +40,19 @@ impl Picker {
         self.previous = previous;
         self.folders = folders;
         self.query = Draft::default();
+        self.forget();
         self.update(chats, groups);
+    }
+
+    /// Drops the found messages, which belong to the query before.
+    pub fn forget(&mut self) {
+        self.found.clear();
+        self.search = Search::Off;
+    }
+
+    /// The message the selected hit was found by.
+    pub fn post(&self) -> Option<&Post> {
+        Some(&self.found[self.current()?.post?].1)
     }
 
     /// Selects the previously opened chat when the current one comes first, so Enter goes back.
@@ -71,6 +98,7 @@ impl Picker {
                 self.hits.push(Hit {
                     index,
                     positions,
+                    post: None,
                     score,
                 });
             }
@@ -84,6 +112,17 @@ impl Picker {
             };
             std::cmp::Reverse((hit.score, opened))
         });
+        // Chats missing from the list, such as ones left long ago, cannot be opened.
+        for (n, (peer, _)) in self.found.iter().enumerate() {
+            if let Some(index) = chats.iter().position(|c| c.peer.id == *peer) {
+                self.hits.push(Hit {
+                    index,
+                    positions: Vec::new(),
+                    post: Some(n),
+                    score: 0,
+                })
+            }
+        }
     }
 
     pub fn key(&mut self, key: K, chats: &[Chat], groups: &[Folder]) {
@@ -103,6 +142,7 @@ impl Picker {
                 let len = self.query.text.len();
                 self.query.key(key);
                 if len != self.query.text.len() {
+                    self.forget();
                     self.update(chats, groups)
                 }
             }
