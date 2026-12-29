@@ -113,8 +113,9 @@ fn landscape() -> image::DynamicImage {
 fn mock(ru: bool) -> App {
     let l = |en: &'static str, russian: &'static str| if ru { russian } else { en };
     let at = |minutes: i64| {
-        "2026-12-28T18:40:00Z".parse::<jiff::Timestamp>().unwrap()
-            + jiff::SignedDuration::from_mins(minutes)
+        // Today, or the interface would show dates instead of times.
+        let today = jiff::Zoned::now().date().at(18, 40, 0, 0);
+        today.in_tz("UTC").unwrap().timestamp() + jiff::SignedDuration::from_mins(minutes)
     };
     let me = l("You", "Вы");
     let anna = l("Anna", "Анна");

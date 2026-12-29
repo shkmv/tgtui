@@ -172,6 +172,19 @@ struct Forward {
     to: Option<(PeerRef, String)>,
 }
 
+/// How long a sent message can be taken back with one key.
+const UNDO: Duration = Duration::from_secs(10);
+
+/// The last sent or forwarded messages, which Ctrl+Z deletes for everyone until `until`.
+struct Undo {
+    peer: PeerRef,
+    ids: Vec<i32>,
+    title: String,
+    /// The sent draft, given back to its chat. A forward has none.
+    draft: Option<Draft>,
+    until: Instant,
+}
+
 /// Applies a confirmed own reaction: the previous one is replaced, `None` removes it.
 fn set_own(reactions: &mut Vec<Reaction>, emoji: Option<&str>) {
     for r in reactions.iter_mut().filter(|r| r.mine && !r.paid) {
@@ -790,6 +803,8 @@ const EDITOR: K = K::Char('\u{5}');
 /// Ctrl+O opens the photo path prompt in INSERT.
 const ATTACH: K = K::Char('\u{f}');
 const PASTE: K = K::Char('\u{16}');
+/// Ctrl+Z deletes what was just sent. A plain letter could be typed right after sending.
+const UNSEND: K = K::Char('\u{1a}');
 /// Telegram limits for an uploaded photo and its caption.
 const PHOTO_BYTES: u64 = 10 * 1000 * 1000;
 const CAPTION: usize = 1024;
@@ -862,6 +877,7 @@ fn ctrl_key(focus: Focus, code: K) -> K {
         (Focus::Search, K::Char('n' | 'j' | 'т' | 'о')) => K::Down,
         (Focus::Search, K::Char('p' | 'k' | 'з' | 'л')) => K::Up,
         (Focus::Chats | Focus::History, K::Char('p' | 'з')) => K::Char('/'),
+        (Focus::Chats | Focus::History, K::Char('z' | 'я')) => UNSEND,
         (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
         (Focus::Write, K::Char('e' | 'у')) => EDITOR,
         (Focus::Write, K::Char('o' | 'щ')) => ATTACH,
@@ -1319,6 +1335,7 @@ struct App {
     bell: Bell,
     react: Option<React>,
     forward: Option<Forward>,
+    undo: Option<Undo>,
     /// A confirmed reaction makes the in-flight history poll stale.
     repoll: bool,
     /// The draft is edited in the popup editor.
@@ -1783,6 +1800,44 @@ impl App {
     fn confirming(&self) -> bool {
         self.forward.as_ref().is_some_and(|f| f.to.is_some())
     }
+    /// What Ctrl+Z takes back right now.
+    fn undoable(&self) -> Option<&Undo> {
+        let normal = matches!(self.focus, Focus::Chats | Focus::History) && !self.overlay();
+        (self.undo.as_ref()).filter(|u| normal && Instant::now() < u.until)
+    }
+    /// Applies the answer to the deletion. A failed one can be repeated, deleting twice is safe.
+    fn undone(&mut self, result: std::result::Result<usize, InvocationError>) -> Result<()> {
+        let open = self.index().map(|i| self.chats[i].peer.id);
+        let Some(undo) = &mut self.undo else {
+            return Ok(());
+        };
+        let open = open == Some(undo.peer.id);
+        self.repoll |= open;
+        // The list preview may still show the message. A reload settles it.
+        self.stale = true;
+        if let Err(e) = result {
+            undo.until = Instant::now() + UNDO;
+            return Err(format!("{} · {e}", t().undo_failed).into());
+        }
+        let undo = self.undo.take().unwrap();
+        if open {
+            self.marked.retain(|id, _| !undo.ids.contains(id));
+            if let Some(posts) = &mut self.posts {
+                let selected = posts.get(self.selected).map(|p| p.id);
+                posts.retain(|p| !undo.ids.contains(&p.id));
+                self.selected = (posts.iter().position(|p| Some(p.id) == selected)).unwrap_or(0);
+            }
+        }
+        if let Some(draft) = undo.draft
+            && let Some(i) = self.find(undo.peer.id)
+            && self.chats[i].draft.text.is_empty()
+            && self.chats[i].draft.photo.is_none()
+        {
+            self.chats[i].draft = draft
+        }
+        self.status = format!("{} · {}", t().undone, undo.title);
+        Ok(())
+    }
     async fn forward_key(&mut self, client: &Client, key: K) -> Result<()> {
         match key {
             K::Esc => self.forward = None,
@@ -1790,20 +1845,32 @@ impl App {
                 let Some(Forward {
                     from,
                     msgs,
-                    to: Some((to, _)),
+                    to: Some((to, title)),
                     ..
                 }) = &self.forward
                 else {
                     return Ok(());
                 };
-                let result = client.forward_messages(*to, msgs, *from).await;
+                let (to, title) = (*to, title.clone());
+                let mut ids = Vec::new();
+                let result = client.forward_messages(to, msgs, *from).await;
                 // The newest copy stands for all of them, a missing one leaves the forward
                 // unconfirmed.
                 let post = result.map(|sent| {
+                    ids.extend(sent.iter().flatten().map(|m| m.id()));
                     let sent: Option<Vec<_>> = sent.into_iter().collect();
                     sent?.into_iter().max_by_key(|m| m.id()).map(Post::from)
                 });
-                self.forwarded(post)?
+                self.forwarded(post)?;
+                if !ids.is_empty() {
+                    self.undo = Some(Undo {
+                        peer: to,
+                        ids,
+                        title,
+                        draft: None,
+                        until: Instant::now() + UNDO,
+                    })
+                }
             }
             _ => {}
         }
@@ -2185,6 +2252,12 @@ impl App {
         if self.confirming() {
             return self.forward_key(client, key).await;
         }
+        if key == UNSEND
+            && let Some(undo) = self.undoable()
+        {
+            let result = client.delete_messages(undo.peer, &undo.ids).await;
+            return self.undone(result);
+        }
         let index = self.index();
         if matches!(self.focus, Focus::Chats | Focus::History) {
             match key {
@@ -2523,7 +2596,13 @@ impl App {
         let sent = timeout(SEND_WAIT, client.send_message(chat.peer, message))
             .await
             .map_err(|_| t().check_history)??;
-        chat.draft = Draft::default();
+        self.undo = Some(Undo {
+            peer: chat.peer,
+            ids: vec![sent.id()],
+            title: chat.title.clone(),
+            draft: Some(std::mem::take(&mut chat.draft)),
+            until: Instant::now() + UNDO,
+        });
         self.arrived(i, sent.clone().into());
         if matches!(self.load, Load::After(_)) {
             self.posts = None
@@ -2612,6 +2691,10 @@ impl App {
                     if std::mem::take(&mut self.dirty) {
                         self.update_folders()
                     }
+                    continue 'draw;
+                }
+                if self.undo.as_ref().is_some_and(|u| now >= u.until) {
+                    self.undo = None;
                     continue 'draw;
                 }
                 if self.expire_typing(now) {
@@ -2771,6 +2854,7 @@ impl App {
             let old_load = self.load;
             let sending =
                 self.focus == Focus::Write && !self.markdown && self.path.is_none() && key == SEND;
+            let undoing = key == UNSEND && self.undoable().is_some();
             let forwarding = self.image.is_none() && self.confirming() && key == SEND;
             let refresh = !self.overlay()
                 && matches!(self.focus, Focus::History | Focus::Chats)
@@ -2780,6 +2864,8 @@ impl App {
                     t().sending
                 } else if forwarding {
                     t().forwarding
+                } else if undoing {
+                    t().undoing
                 } else if refresh {
                     t().refreshing
                 } else if self.react.is_some() && key == K::Enter {
@@ -2854,6 +2940,14 @@ impl App {
                         self.forward_lost()
                     } else if sending {
                         t().check_history
+                    } else if undoing {
+                        // Deleting twice is safe, so the key gets another try.
+                        if let Some(undo) = &mut self.undo {
+                            undo.until = Instant::now() + UNDO
+                        }
+                        self.stale = true;
+                        self.repoll = true;
+                        t().undo_failed
                     } else {
                         t().timed_out
                     }

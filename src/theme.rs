@@ -18,7 +18,20 @@ pub struct Palette {
     pub mint: Color,
     pub text: Color,
     pub dim: Color,
+    /// Fills of the chat tags, readable under `base` text.
+    pub tags: [Color; 8],
 }
+
+const TAGS: [Color; 8] = [
+    Color::Rgb(255, 138, 128),
+    Color::Rgb(255, 171, 94),
+    Color::Rgb(232, 212, 77),
+    Color::Rgb(142, 219, 106),
+    Color::Rgb(84, 214, 196),
+    Color::Rgb(110, 181, 255),
+    Color::Rgb(177, 151, 255),
+    Color::Rgb(255, 138, 206),
+];
 
 impl Palette {
     pub const ORIGINAL: Self = Self {
@@ -32,6 +45,7 @@ impl Palette {
         mint: Color::Rgb(120, 229, 193),
         text: Color::Rgb(228, 238, 247),
         dim: Color::Rgb(160, 182, 200),
+        tags: TAGS,
     };
 
     /// Surfaces lean toward the accent, and every ink keeps a readable contrast on
@@ -60,6 +74,7 @@ impl Palette {
             mint: ink(green),
             text: fg,
             dim: ink(mix(fg, bg, 0.4)),
+            tags: TAGS.map(|c| readable(c, fg, &[bg], 4.5)),
         }
     }
 }
@@ -264,6 +279,10 @@ color3 = '#ffe680'
             for ink in [p.blue, p.warning, p.amber, p.mint, p.dim] {
                 assert!(contrast(ink, s) >= 3.0, "{ink:?} on {s:?}");
             }
+        }
+        for (i, tag) in p.tags.iter().enumerate() {
+            assert!(contrast(p.base, *tag) >= 4.5, "{tag:?}");
+            assert!(!p.tags[..i].contains(tag), "{tag:?} repeats");
         }
     }
 
