@@ -1,6 +1,6 @@
 [package]
 name = "tgtui"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Minimal keyboard-driven Telegram client for the terminal"
 license = "MIT"
