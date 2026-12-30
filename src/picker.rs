@@ -1,4 +1,7 @@
-use crate::{Chat, Draft, Focus, Found, K, Post, folders::Folder};
+use crate::{
+    Chat, Draft, Focus, Found, K, Post,
+    folders::{Folder, everyone},
+};
 use nucleo_matcher::{
     Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
@@ -79,10 +82,10 @@ impl Picker {
         let mut buf = Vec::new();
         self.selected = 0;
         self.hits.clear();
-        let order = if self.folders {
+        let order: Vec<_> = if self.folders {
             (0..groups.len()).collect()
         } else {
-            groups[0].rows.clone()
+            everyone(chats, groups).collect()
         };
         for index in order {
             let name = if self.folders {

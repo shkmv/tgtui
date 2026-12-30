@@ -68,6 +68,47 @@ pub struct Scopes {
     pub broadcasts: bool,
 }
 
+/// How much an unread chat asks for. Every chat has at most one level.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    /// Unread mentions or replies to the user, even in a muted chat.
+    Mention,
+    /// Unread and not muted.
+    Alert,
+    /// Unread and muted.
+    Quiet,
+}
+
+/// Id of the folder with the chats marked `@` or `!`.
+pub const ATTENTION: i32 = -8;
+pub const ARCHIVE: i32 = -7;
+
+/// Folder ids behind the keys 1-9. The place of a folder does not depend on which folders are
+/// empty right now, so a key always means the same folder.
+pub fn numbered(filters: &[DialogFilter]) -> Vec<i32> {
+    let own = filters.iter().filter_map(|filter| match filter {
+        DialogFilter::Default => None,
+        DialogFilter::Filter(f) => Some(f.id),
+        DialogFilter::Chatlist(f) => Some(f.id),
+    });
+    // Private, groups, channels, bots and the archive.
+    let mut ids: Vec<_> = [0, ATTENTION].into_iter().chain(own).collect();
+    ids.extend([-3, -4, -5, -6, ARCHIVE]);
+    ids.truncate(9);
+    ids
+}
+
+/// Every chat once, the archive last. "All chats" leaves archived chats out.
+pub fn everyone(chats: &[Chat], folders: &[Folder]) -> impl Iterator<Item = usize> {
+    let rows = |id| {
+        let folder = folders.iter().find(move |f| f.id == id);
+        folder.into_iter().flat_map(|f| f.rows.iter().copied())
+    };
+    // An open chat may be kept in a folder it has left, so the flag decides.
+    (rows(0).filter(|&i| !chats[i].info.archived))
+        .chain(rows(ARCHIVE).filter(|&i| chats[i].info.archived))
+}
+
 /// A notification scope: private chats and bots, groups, or channels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -98,7 +139,6 @@ pub struct Folder {
     pub title: String,
     pub rows: Vec<usize>,
     pub row: usize,
-    pub unread: usize,
 }
 
 fn peers(list: &[InputPeer], saved: Option<PeerId>) -> impl Iterator<Item = PeerId> {
@@ -147,6 +187,15 @@ impl Chat {
     pub fn alert(&self, scopes: &Scopes) -> bool {
         self.unread() && !self.quiet(scopes)
     }
+    pub fn level(&self, scopes: &Scopes) -> Option<Level> {
+        if self.mentioned() {
+            Some(Level::Mention)
+        } else if self.alert(scopes) {
+            Some(Level::Alert)
+        } else {
+            self.unread().then_some(Level::Quiet)
+        }
+    }
     /// One-to-one chat where Telegram reports read receipts and typing.
     pub fn private(&self) -> bool {
         matches!(self.info.kind, Kind::Contact | Kind::Private | Kind::Bot) && !self.info.saved
@@ -155,16 +204,19 @@ impl Chat {
 
 /// `keep` names a folder id and the index of its open chat, which stays there even when it
 /// no longer matches.
-pub fn build(chats: &[Chat], filters: &[DialogFilter], keep: Option<(i32, usize)>) -> Vec<Folder> {
+pub fn build(
+    chats: &[Chat],
+    filters: &[DialogFilter],
+    scopes: &Scopes,
+    keep: Option<(i32, usize)>,
+) -> Vec<Folder> {
     let mut folders = Vec::new();
     let mut add = |id, title: &str, rows: Vec<usize>| {
-        let unread = rows.iter().filter(|&&i| chats[i].unread()).count();
         folders.push(Folder {
             id,
             title: title.into(),
             rows,
             row: 0,
-            unread,
         });
     };
     // Pinned chats stay on top, chats with live messages follow, the rest keep the server order.
@@ -174,7 +226,19 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter], keep: Option<(i32, usize)
         let top = chat.info.pinned && !chat.info.archived;
         std::cmp::Reverse(if top { u64::MAX } else { chat.bumped })
     });
-    add(0, t().all_chats, order.clone());
+    let listed = |i: usize| !chats[i].info.archived;
+    let all = order.iter().copied();
+    add(
+        0,
+        t().all_chats,
+        all.filter(|&i| keep == Some((0, i)) || listed(i)).collect(),
+    );
+    let waiting: Vec<_> = (order.iter().copied())
+        .filter(|&i| keep == Some((ATTENTION, i)) || chats[i].mentioned() || chats[i].alert(scopes))
+        .collect();
+    if !waiting.is_empty() {
+        add(ATTENTION, t().attention, waiting)
+    }
     let saved = chats.iter().find(|c| c.info.saved).map(|c| c.peer.id);
     for filter in filters {
         let (id, TextWithEntities::Entities(title), pins, include, exclude) = match filter {
@@ -231,7 +295,9 @@ pub fn build(chats: &[Chat], filters: &[DialogFilter], keep: Option<(i32, usize)
         let rows: Vec<_> = order
             .iter()
             .copied()
-            .filter(|&i| keep == Some((id, i)) || predicate(&chats[i]))
+            .filter(|&i| {
+                keep == Some((id, i)) || (id == ARCHIVE || listed(i)) && predicate(&chats[i])
+            })
             .collect();
         if !rows.is_empty() {
             add(id, title, rows)

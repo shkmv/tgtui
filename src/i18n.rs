@@ -117,6 +117,9 @@ pub struct Text {
     pub long_date: &'static str,
     // Built-in folders.
     pub all_chats: &'static str,
+    pub attention: &'static str,
+    pub sections: &'static str,
+    pub no_section: &'static str,
     pub unread_folder: &'static str,
     pub pinned: &'static str,
     pub private: &'static str,
@@ -215,10 +218,11 @@ pub struct Text {
     pub found_message: &'static str,
     pub chats: &'static str,
     pub last_message: &'static str,
-    pub folder_stats: fn(usize, usize) -> String,
-    /// Counters above the chat list: chats with unread mentions, unread unmuted chats.
+    pub folder_stats: fn(usize) -> String,
+    /// Counters of chats: with unread mentions, other unread unmuted, unread muted.
     pub mentions_label: &'static str,
     pub alerts_label: &'static str,
+    pub quiet_label: &'static str,
     pub no_messages: &'static str,
     pub no_chats: &'static str,
     pub typing: &'static str,
@@ -304,6 +308,9 @@ pub const EN: Text = Text {
     short_date: "%b %-d",
     long_date: "%b %-d %H:%M",
     all_chats: "All chats",
+    attention: "Attention",
+    sections: "Folders",
+    no_section: "no such folder, or it is empty now",
     unread_folder: "Unread",
     pinned: "Pinned",
     private: "Private",
@@ -392,12 +399,13 @@ pub const EN: Text = Text {
     found_message: " Found message ",
     chats: " Chats ",
     last_message: " Last message ",
-    folder_stats: |chats, unread| {
+    folder_stats: |chats| {
         let noun = if chats == 1 { "chat" } else { "chats" };
-        format!("{chats} {noun} · {unread} unread")
+        format!("{chats} {noun}")
     },
     mentions_label: "mentions",
     alerts_label: "notifying",
+    quiet_label: "muted",
     no_messages: "No messages",
     no_chats: "No chats",
     typing: "typing…",
@@ -411,7 +419,7 @@ pub const EN: Text = Text {
     unread_divider: " Unread ",
     new_divider: " New ",
     hint_photo: "Esc close photo",
-    hint_chats: "f folders   / search   n next chat   s summary   j/k chats   l open   U read/unread   M mute/unmute   q quit",
+    hint_chats: "f folders   1-9 folder   / search   n next chat   s summary   j/k chats   l open   U read/unread   M mute/unmute   t one line   q quit",
     hint_search: "↑↓ select   Enter open   Esc back   Ctrl+n/p select",
     hint_forward_pick: "↑↓ select   Enter choose   Esc cancel   Ctrl+n/p select",
     hint_forward: "F2 forward   Esc cancel",
@@ -490,6 +498,9 @@ pub const RU: Text = Text {
     short_date: "%d.%m",
     long_date: "%d.%m %H:%M",
     all_chats: "Все чаты",
+    attention: "Внимание",
+    sections: "Разделы",
+    no_section: "такого раздела нет или он сейчас пуст",
     unread_folder: "Непрочитанные",
     pinned: "Закреплённые",
     private: "Личные",
@@ -578,12 +589,13 @@ pub const RU: Text = Text {
     found_message: " Найденное сообщение ",
     chats: " Чаты ",
     last_message: " Последнее сообщение ",
-    folder_stats: |chats, unread| {
+    folder_stats: |chats| {
         let noun = ru_plural(chats, ["чат", "чата", "чатов"]);
-        format!("{chats} {noun} · {unread} непрочит.")
+        format!("{chats} {noun}")
     },
     mentions_label: "упомин.",
-    alerts_label: "с уведомл.",
+    alerts_label: "со звуком",
+    quiet_label: "тихих",
     no_messages: "Нет сообщений",
     no_chats: "Нет чатов",
     typing: "печатает…",
@@ -597,7 +609,7 @@ pub const RU: Text = Text {
     unread_divider: " Непрочитанные ",
     new_divider: " Новые ",
     hint_photo: "Esc закрыть фото",
-    hint_chats: "f папки   / поиск   n следующий чат   s сводка   j/k чаты   l открыть   U прочитано/нет   M звук   q выход",
+    hint_chats: "f папки   1-9 раздел   / поиск   n следующий чат   s сводка   j/k чаты   l открыть   U прочитано/нет   M звук   t в одну строку   q выход",
     hint_search: "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
     hint_forward_pick: "↑↓ выбор   Enter выбрать   Esc отмена   Ctrl+n/p выбор",
     hint_forward: "F2 переслать   Esc отмена",
@@ -728,13 +740,13 @@ mod tests {
 
     #[test]
     fn plurals_and_hints() {
-        let stats = |lang: Lang, n| (lang.text().folder_stats)(n, 0);
-        assert_eq!(stats(Lang::Ru, 1), "1 чат · 0 непрочит.");
-        assert_eq!(stats(Lang::Ru, 3), "3 чата · 0 непрочит.");
-        assert_eq!(stats(Lang::Ru, 11), "11 чатов · 0 непрочит.");
-        assert_eq!(stats(Lang::Ru, 21), "21 чат · 0 непрочит.");
-        assert_eq!(stats(Lang::En, 1), "1 chat · 0 unread");
-        assert_eq!(stats(Lang::En, 5), "5 chats · 0 unread");
+        let stats = |lang: Lang, n| (lang.text().folder_stats)(n);
+        assert_eq!(stats(Lang::Ru, 1), "1 чат");
+        assert_eq!(stats(Lang::Ru, 3), "3 чата");
+        assert_eq!(stats(Lang::Ru, 11), "11 чатов");
+        assert_eq!(stats(Lang::Ru, 21), "21 чат");
+        assert_eq!(stats(Lang::En, 1), "1 chat");
+        assert_eq!(stats(Lang::En, 5), "5 chats");
         // The footer splits hints into `key action` pairs.
         for text in [&EN, &RU] {
             for hint in [

@@ -432,6 +432,9 @@ struct Draft {
     photo: Option<Attachment>,
 }
 impl Draft {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.photo.is_none() && self.reply.is_none()
+    }
     /// Longest text Telegram takes with this draft, counted without Markdown markers.
     fn limit(&self) -> usize {
         if self.photo.is_some() {
@@ -586,6 +589,8 @@ struct Chat {
     read_ids: HashSet<i32>,
     /// `bumps` when mentions were last read here or elsewhere.
     mentions_at: u64,
+    /// `bumps` when the chat was last moved to the archive or back.
+    archived_at: u64,
     /// `bumps` when the user last pressed a key in this chat's history or input.
     opened: u64,
 }
@@ -624,6 +629,7 @@ impl Chat {
             mention_ids: HashSet::new(),
             read_ids: HashSet::new(),
             mentions_at: 0,
+            archived_at: 0,
             opened: 0,
         })
     }
@@ -639,6 +645,10 @@ impl Chat {
         self.draft = old.draft;
         self.opened = old.opened;
         self.read_out = self.read_out.max(old.read_out);
+        if old.archived_at > since {
+            self.info.archived = old.info.archived;
+            self.archived_at = old.archived_at;
+        }
         if old.bumped > since {
             self.bumped = old.bumped
         }
@@ -961,6 +971,8 @@ enum Live {
         scope: folders::Scope,
         settings: tl::enums::PeerNotifySettings,
     },
+    /// Chats moved to the archive or back on any device.
+    Archived(Vec<(PeerId, bool)>),
     Lost(String),
     /// The first update after `Lost`.
     Back,
@@ -1014,6 +1026,11 @@ impl Live {
                     channel: Some(PeerId::channel(u.channel_id)?),
                     ids: u.messages,
                 },
+                Raw::FolderPeers(u) => Self::Archived(
+                    (u.folder_peers.into_iter())
+                        .map(|tl::enums::FolderPeer::Peer(p)| (p.peer.into(), p.folder_id == 1))
+                        .collect(),
+                ),
                 Raw::NotifySettings(u) => {
                     use folders::Scope;
                     use tl::enums::NotifyPeer as N;
@@ -1351,6 +1368,10 @@ struct App {
     /// Private chats with a typing peer and the moment the status expires.
     typing: HashMap<PeerId, Instant>,
     first: usize,
+    /// One line per chat in the list.
+    dense: bool,
+    /// Exists while `dense` is on, so the choice outlives a restart.
+    dense_file: Option<PathBuf>,
     picker: picker::Picker,
     focus: Focus,
     posts: Option<Vec<Post>>,
@@ -1525,6 +1546,7 @@ impl App {
                     if dropped > 0 {
                         self.bumps += 1;
                         chat.mentions_at = self.bumps;
+                        self.dirty = true;
                     }
                     found += dropped;
                     unknown |= chat.mentions > chat.mention_ids.len() as i32;
@@ -1542,6 +1564,20 @@ impl App {
             }
             Live::Marked { peer, unread } => {
                 self.set_marked(peer, unread);
+                false
+            }
+            Live::Archived(peers) => {
+                for (peer, archived) in peers {
+                    let Some(i) = self.find(peer) else {
+                        self.stale = true;
+                        continue;
+                    };
+                    self.bumps += 1;
+                    self.chats[i].archived_at = self.bumps;
+                    self.chats[i].info.archived = archived;
+                }
+                // At once: a search or a jump must not look for the chat in its old folder.
+                self.update_folders();
                 false
             }
             Live::Notify { peer, settings } => {
@@ -1669,10 +1705,12 @@ impl App {
     /// Applies the current mention state of message `id` in chat `i`.
     fn mention_state(&mut self, i: usize, id: i32, unread: bool) {
         let chat = &mut self.chats[i];
+        let was = chat.mentioned();
         if chat.mention_state(id, unread) {
             self.bumps += 1;
             chat.mentions_at = self.bumps;
         }
+        self.dirty |= was != chat.mentioned();
     }
     /// Applies the answer to the acknowledgement of the mention in message `id`.
     fn acked(&mut self, peer: PeerId, id: i32, result: Result<()>) -> Result<()> {
@@ -1693,6 +1731,7 @@ impl App {
             }
             self.bumps += 1;
             chat.mentions_at = self.bumps;
+            self.dirty = true;
         }
         for post in self
             .posts
@@ -2058,13 +2097,14 @@ impl App {
     /// `previous` names the peers at the old chat indexes when `chats` was replaced.
     fn rebuild_folders(&mut self, previous: Option<&[PeerId]>) {
         let active = self.folders.get(self.folder).map_or(0, |f| f.id);
-        let old_peer = |index: usize| previous.map_or(self.chats[index].peer.id, |p| p[index]);
+        let old_peer =
+            |index: usize| previous.map_or_else(|| self.chats[index].peer.id, |p| p[index]);
         // Reading the open chat must not drop it from a folder of unread chats.
         let open = self.index().map(old_peer);
         let keep = (self.chats.iter())
             .position(|c| Some(c.peer.id) == open)
             .map(|i| (active, i));
-        let mut folders = folders::build(&self.chats, &self.filters, keep);
+        let mut folders = folders::build(&self.chats, &self.filters, &self.scopes, keep);
         for folder in &mut folders {
             if let Some(old) = self.folders.iter().find(|f| f.id == folder.id)
                 && let Some(&index) = old.rows.get(old.row)
@@ -2155,10 +2195,28 @@ impl App {
                 self.stale |= chat.keep_live(old, self.since)
             }
         }
-        // The open chat keeps its history and draft even when the new list lacks it.
-        if let Some(chat) = open.and_then(|peer| old.remove(&peer)) {
-            self.chats.push(chat)
+        // The open chat keeps its history even when the new list lacks it, and no draft is lost.
+        let mut kept: Vec<_> = (old.into_values())
+            .filter(|c| Some(c.peer.id) == open || !c.draft.is_empty())
+            .collect();
+        kept.sort_by_key(|c| std::cmp::Reverse(c.last.as_ref().map(|p| p.date)));
+        for chat in &mut kept {
+            if Some(chat.peer.id) == open {
+                continue;
+            }
+            if chat.bumped > self.since {
+                // Newer than the list: another reload brings its true state.
+                self.stale = true
+            } else {
+                // Deleted elsewhere: only the draft is still true.
+                chat.last = None;
+                chat.unread = 0;
+                chat.info.marked = false;
+                chat.mentions = 0;
+                chat.mention_ids.clear();
+            }
         }
+        self.chats.extend(kept);
         self.lookup = (self.chats.iter().enumerate())
             .map(|(i, c)| (c.peer.id, i))
             .collect();
@@ -2166,7 +2224,7 @@ impl App {
         if let Some(i) = open.and_then(|peer| self.lookup.get(&peer).copied())
             && self.index() != Some(i)
         {
-            self.show_in_all(i);
+            self.reveal(i);
         }
         self.refresh_picker(picked);
     }
@@ -2178,7 +2236,7 @@ impl App {
         if let Some(i) = current
             && self.index() != current
         {
-            self.show_in_all(i);
+            self.reveal(i);
         }
         self.refresh_picker(picked);
     }
@@ -2231,15 +2289,15 @@ impl App {
         }
         Ok(())
     }
-    /// Opens chat `i` in the all chats folder, where live sync may have moved it.
-    fn show_in_all(&mut self, i: usize) {
-        self.folder = 0;
-        self.first = 0;
-        self.folders[0].row = self.folders[0]
-            .rows
-            .iter()
-            .position(|&j| j == i)
+    /// Opens chat `i` in the all chats folder or, for an archived one, in the archive.
+    fn reveal(&mut self, i: usize) {
+        let archived = self.chats[i].info.archived;
+        self.folder = (self.folders.iter())
+            .position(|f| archived && f.id == folders::ARCHIVE)
             .unwrap_or(0);
+        self.first = 0;
+        let folder = &mut self.folders[self.folder];
+        folder.row = folder.rows.iter().position(|&j| j == i).unwrap_or(0);
     }
     /// Reloads every dialog in the background after live sync lost track of the list.
     fn resync(&mut self, client: &Client) {
@@ -2267,13 +2325,22 @@ impl App {
         self.focus = Focus::Chats;
         self.dirty = true;
     }
-    /// Opens chat `i` in the current folder or, when it is not there, in all chats.
+    fn toggle_dense(&mut self) -> Result<()> {
+        match &self.dense_file {
+            Some(file) if !self.dense => fs::write(file, "")?,
+            Some(file) if file.try_exists()? => fs::remove_file(file)?,
+            _ => {}
+        }
+        self.dense = !self.dense;
+        Ok(())
+    }
+    /// Opens chat `i` in the current folder or, when it is not there, in all chats or the archive.
     fn open_chat(&mut self, i: usize) {
         let folder = &mut self.folders[self.folder];
         if let Some(pos) = folder.rows.iter().position(|&j| j == i) {
             folder.row = pos;
         } else {
-            self.show_in_all(i);
+            self.reveal(i);
         }
         self.focus = Focus::History;
     }
@@ -2281,7 +2348,7 @@ impl App {
     /// come last, the longest left first, so a mention that stays unread does not block the rest.
     fn next_waiting(&self) -> Option<usize> {
         let open = self.index().filter(|_| self.focus == Focus::History);
-        (self.folders[0].rows.iter().copied())
+        folders::everyone(&self.chats, &self.folders)
             .filter(|&i| Some(i) != open)
             .filter(|&i| self.chats[i].mentioned() || self.chats[i].alert(&self.scopes))
             .min_by_key(|&i| {
@@ -2345,6 +2412,7 @@ impl App {
             K::Char('ь') => K::Char('m'),
             K::Char('й') => K::Char('q'),
             K::Char('т') => K::Char('n'),
+            K::Char('е') => K::Char('t'),
             K::Char('Г') => K::Char('U'),
             K::Char('Ь') => K::Char('M'),
             _ => key,
@@ -2406,6 +2474,15 @@ impl App {
                         1
                     };
                     self.switch_folder((self.folder + step) % len);
+                    return Ok(());
+                }
+                K::Char(digit @ '1'..='9') => {
+                    let ids = folders::numbered(&self.filters);
+                    let id = ids.get(digit as usize - '1' as usize);
+                    match self.folders.iter().position(|f| Some(&f.id) == id) {
+                        Some(folder) => self.switch_folder(folder),
+                        None => self.status = format!("{digit}: {}", t().no_section),
+                    }
                     return Ok(());
                 }
                 K::Char('n') => {
@@ -2531,6 +2608,7 @@ impl App {
             Focus::Chats => match key {
                 K::Enter | K::Right | K::Tab if index.is_some() => self.focus = Focus::History,
                 K::Char('r') | K::F(5) => self.dialogs(client).await?,
+                K::Char('t') => self.toggle_dense()?,
                 K::Char('U') if let Some(i) = index => self.toggle_read(client, i).await?,
                 K::Char('M') if let Some(i) = index => self.toggle_mute(client, i).await?,
                 _ => self.navigate(key),
@@ -2809,6 +2887,10 @@ impl App {
                 }
                 let mut touched = false;
                 while let Ok(event) = live.try_recv() {
+                    if matches!(event, Live::Archived(_)) {
+                        // It changes the lists at once, so the next key must act on a new screen.
+                        flush = Some(now)
+                    }
                     touched |= self.live(event, now);
                     flush.get_or_insert(now + THROTTLE);
                 }
@@ -3163,8 +3245,11 @@ async fn main() -> Result<()> {
     let summaries = data_dir()?
         .join("summaries")
         .join(client.get_me().await?.id().to_string());
+    let dense_file = data_dir()?.join("one-line-list");
     let mut app = App {
         summaries,
+        dense: dense_file.exists(),
+        dense_file: Some(dense_file),
         bell: Bell::from_env(),
         ..App::default()
     };

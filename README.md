@@ -59,9 +59,9 @@ The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=r
 | --- | --- |
 | j / k, h / l | Move, switch between chats and messages |
 | Ctrl+P, Space or / | Find a chat by title or by its messages |
-| f, [ and ] | Pick a folder, previous and next folder |
+| f, [ and ], 1-9 | Pick a folder, previous and next folder, folder by its digit |
 | n | Next chat with a mention or an unmuted unread message |
-| U / M | Toggle read, toggle mute (chat list) |
+| U / M / t | Toggle read, toggle mute, one line per chat (chat list) |
 | i, then F2 or Ctrl+Enter | Write and send; Enter only starts a new line |
 | Ctrl+E / Ctrl+O / Ctrl+V | Large editor, attach a photo, paste text or an image |
 | R / F / e / y / v | Reply, forward, react, copy, select several |
