@@ -2,6 +2,10 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- The folder name above the chat list is hidden when the folder column shows it
+
 ## [0.4.0] - 2026-12-30
 
 - New "Attention" folder with every chat that has a mention or an unmuted unread message
