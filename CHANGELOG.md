@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-30
 
 - Photo previews in the chat are real pictures in Kitty and herdr instead of colored blocks
 
@@ -31,6 +31,7 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.3.1]: https://github.com/shkmv/tgtui/releases/tag/v0.3.1
 [0.3.0]: https://github.com/shkmv/tgtui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shkmv/tgtui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shkmv/tgtui/releases/tag/v0.1.0
