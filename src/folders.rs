@@ -236,9 +236,9 @@ pub fn build(
     let waiting: Vec<_> = (order.iter().copied())
         .filter(|&i| keep == Some((ATTENTION, i)) || chats[i].mentioned() || chats[i].alert(scopes))
         .collect();
-    if !waiting.is_empty() {
-        add(ATTENTION, t().attention, waiting)
-    }
+    // Shown even when empty, so the keys in the folder column have no gap.
+    add(ATTENTION, t().attention, waiting);
+    let mut own_unread = false;
     let saved = chats.iter().find(|c| c.info.saved).map(|c| c.peer.id);
     for filter in filters {
         let (id, TextWithEntities::Entities(title), pins, include, exclude) = match filter {
@@ -276,7 +276,9 @@ pub fn build(
                 .position(|id| *id == chats[i].peer.id)
                 .unwrap_or(usize::MAX)
         });
-        add(id, &clean(&title.text), rows);
+        let title = clean(&title.text);
+        own_unread |= title.trim().to_lowercase() == t().unread_folder.to_lowercase();
+        add(id, &title, rows);
     }
     type Group = (&'static str, fn(&Chat) -> bool);
     let groups: [Group; 7] = [
@@ -299,7 +301,8 @@ pub fn build(
                 keep == Some((id, i)) || (id == ARCHIVE || listed(i)) && predicate(&chats[i])
             })
             .collect();
-        if !rows.is_empty() {
+        // A Telegram folder with the same name replaces the built-in unread one.
+        if !rows.is_empty() && !(id == -1 && own_unread) {
             add(id, title, rows)
         }
     }
