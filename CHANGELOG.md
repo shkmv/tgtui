@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-30
 
 - "Attention" stays in the folder list when it is empty, so the digits have no gap
 - The built-in "Unread" folder is hidden when a Telegram folder has the same name
@@ -53,6 +53,7 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.4.2]: https://github.com/shkmv/tgtui/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shkmv/tgtui/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shkmv/tgtui/releases/tag/v0.4.0
 [0.3.1]: https://github.com/shkmv/tgtui/releases/tag/v0.3.1
