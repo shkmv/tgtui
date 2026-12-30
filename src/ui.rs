@@ -191,7 +191,7 @@ impl App {
                 self.rail(f, sections)
             }
             if !side.is_empty() {
-                self.sidebar(f, side, list)
+                self.sidebar(f, side, list, rail > 0)
             }
             if !thread.is_empty() {
                 self.thread(f, thread)
@@ -279,6 +279,8 @@ impl App {
         } else {
             let hints = help
                 .split("   ")
+                // The folder column makes the folder window needless, though the key still works.
+                .filter(|s| area.width < RAIL || !s.starts_with("f "))
                 .flat_map(|s| {
                     let (key, action) = s.split_once(' ').unwrap();
                     [
@@ -682,33 +684,36 @@ impl App {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
     }
 
-    fn sidebar(&mut self, f: &mut Frame, r: Rect, focused: bool) {
+    fn sidebar(&mut self, f: &mut Frame, r: Rect, focused: bool, rail: bool) {
         fill(f, r, pal().panel);
         let folder = &self.folders[self.folder];
-        let header = pad(row(r, 1), 1);
-        let count = format!(
-            " {}{}",
-            folder.rows.len(),
-            if self.more.is_some() { "…" } else { "" }
-        );
-        let [title, total] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(count.chars().count() as u16),
-        ])
-        .areas(header);
-        f.render_widget(
-            Line::from(vec![
-                "f ".fg(pal().mint),
-                folder
-                    .title
-                    .as_str()
-                    .bold()
-                    .fg(if focused { pal().blue } else { pal().text }),
-            ]),
-            title,
-        );
-        f.render_widget(count.fg(pal().dim), total);
-        let counters = pad(row(r, 2), 1);
+        // The folder column already names the folder.
+        if !rail {
+            let header = pad(row(r, 1), 1);
+            let count = format!(
+                " {}{}",
+                folder.rows.len(),
+                if self.more.is_some() { "…" } else { "" }
+            );
+            let [title, total] = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(count.chars().count() as u16),
+            ])
+            .areas(header);
+            f.render_widget(
+                Line::from(vec![
+                    "f ".fg(pal().mint),
+                    folder
+                        .title
+                        .as_str()
+                        .bold()
+                        .fg(if focused { pal().blue } else { pal().text }),
+                ]),
+                title,
+            );
+            f.render_widget(count.fg(pal().dim), total);
+        }
+        let counters = pad(row(r, if rail { 1 } else { 2 }), 1);
         f.render_widget(self.attention(self.chats.iter(), counters.width), counters);
         if folder.rows.is_empty() {
             return center(f, r, t().no_chats);
@@ -862,7 +867,9 @@ impl App {
 
     /// All folders beside the list on wide screens, each with its key and top counter.
     fn rail(&self, f: &mut Frame, r: Rect) {
-        f.render_widget(t().sections.fg(pal().dim), pad(row(r, 1), 2));
+        let loading = if self.more.is_some() { "…" } else { "" };
+        let heading = format!("{}{loading}", t().sections);
+        f.render_widget(heading.fg(pal().dim), pad(row(r, 1), 2));
         let area = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
         let rows = usize::from(area.height);
         // `None` is the line before the Telegram folders and before the built-in ones.
@@ -2149,9 +2156,13 @@ mod tests {
             assert_eq!(app.folders[app.folder].title, "Личные");
         }
         // The folder column shows the same digits, and only when there is room.
+        app.status.clear();
         let screen = render(&mut app, 120, 30);
         assert!(screen.contains("▎3 Личные") && screen.contains(" 4 Группы"));
-        assert!(!render(&mut app, 119, 30).contains("4 Группы"));
+        assert!(!screen.contains("f Личные") && !screen.contains("f папки"));
+        let narrow = render(&mut app, 119, 30);
+        assert!(!narrow.contains("4 Группы"));
+        assert!(narrow.contains("f Личные") && narrow.contains("f папки"));
         app.focus = Focus::Write;
         app.key(&client, K::Char('4')).await.unwrap();
         assert_eq!(app.folders[app.folder].title, "Личные");
