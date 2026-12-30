@@ -714,7 +714,13 @@ impl App {
             f.render_widget(count.fg(pal().dim), total);
         }
         let counters = pad(row(r, if rail { 1 } else { 2 }), 1);
-        f.render_widget(self.attention(self.chats.iter(), counters.width), counters);
+        // The folder column counts the other folders, so there the line is about the open one.
+        let counted = if rail {
+            self.attention(folder.rows.iter().map(|&i| &self.chats[i]), counters.width)
+        } else {
+            self.attention(self.chats.iter(), counters.width)
+        };
+        f.render_widget(counted, counters);
         if folder.rows.is_empty() {
             return center(f, r, t().no_chats);
         }
@@ -915,8 +921,11 @@ impl App {
             ])
             .areas(pad(line, 1));
             let title = cut(&folder.title, usize::from(name.width).saturating_sub(2));
-            let title = Line::from(vec![key(&keys, folder.id), Span::raw(title)]);
-            f.render_widget(title, name);
+            let mut title = Span::raw(title);
+            if folder.rows.is_empty() && n != self.folder {
+                title = title.fg(pal().dim)
+            }
+            f.render_widget(Line::from(vec![key(&keys, folder.id), title]), name);
             f.render_widget(counter, count);
         }
     }
@@ -1979,12 +1988,52 @@ mod tests {
         app.navigate(crate::K::Down);
         app.update_folders();
         assert_eq!(app.folders[1].rows, [1]);
-        // Muting all groups by default empties the folder, which then goes away.
+        // Muting all groups by default empties the folder, which keeps its place and key.
         app.switch_folder(0);
         app.chats[1].info.scoped = true;
         app.scopes.chats = true;
         app.update_folders();
-        assert!(app.folders.iter().all(|f| f.id != ATTENTION));
+        assert_eq!(app.folders[1].id, ATTENTION);
+        assert!(app.folders[1].rows.is_empty());
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("2 Внимание"));
+        // The line above the list counts the open folder beside the folder column.
+        assert!(screen.contains("●2 тихих"));
+        app.switch_folder(1);
+        assert!(!render(&mut app, 120, 30).contains("тихих"));
+    }
+
+    #[test]
+    fn own_unread_folder_replaces_the_built_in_one() {
+        use crate::tl::types::{DialogFilterChatlist, TextWithEntities};
+        let mut app = fixture();
+        let unread = |app: &App| -> Vec<i32> {
+            let same = app
+                .folders
+                .iter()
+                .filter(|f| f.title.to_lowercase() == "непрочитанные");
+            same.map(|f| f.id).collect()
+        };
+        assert_eq!(unread(&app), [-1]);
+        app.filters = vec![
+            DialogFilterChatlist {
+                has_my_invites: false,
+                title_noanimate: false,
+                id: 5,
+                title: TextWithEntities {
+                    text: "непрочитанные".into(),
+                    entities: vec![],
+                }
+                .into(),
+                emoticon: None,
+                color: None,
+                pinned_peers: vec![],
+                include_peers: vec![],
+            }
+            .into(),
+        ];
+        app.update_folders();
+        assert_eq!(unread(&app), [5]);
     }
 
     #[test]
@@ -2145,16 +2194,19 @@ mod tests {
         app.key(&client, K::Char('4')).await.unwrap();
         assert_eq!(app.folders[app.folder].title, "Группы");
         assert!(app.focus == Focus::Chats);
-        // Reading everything removes "Внимание" and moves the rest, the digits stay.
+        // Reading everything empties "Внимание", the digits stay.
         app.chats[1].unread = 0;
         app.update_folders();
         app.key(&client, K::Char('3')).await.unwrap();
         assert_eq!(app.folders[app.folder].title, "Личные");
-        for empty in ['2', '9'] {
-            app.key(&client, K::Char(empty)).await.unwrap();
-            assert!(app.status.contains("пуст"));
-            assert_eq!(app.folders[app.folder].title, "Личные");
-        }
+        app.key(&client, K::Char('9')).await.unwrap();
+        assert!(app.status.contains("пуст"));
+        assert_eq!(app.folders[app.folder].title, "Личные");
+        app.key(&client, K::Char('2')).await.unwrap();
+        assert_eq!(app.folders[app.folder].title, "Внимание");
+        assert_eq!(app.index(), None);
+        assert!(render(&mut app, 120, 30).contains("2 Внимание"));
+        app.key(&client, K::Char('3')).await.unwrap();
         // The folder column shows the same digits, and only when there is room.
         app.status.clear();
         let screen = render(&mut app, 120, 30);

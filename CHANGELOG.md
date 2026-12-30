@@ -2,6 +2,12 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- "Attention" stays in the folder list when it is empty, so the digits have no gap
+- The built-in "Unread" folder is hidden when a Telegram folder has the same name
+- Next to the folder column, the counters above the chat list are about the open folder
+
 ## [0.4.1] - 2026-12-30
 
 - The folder name above the chat list is hidden when the folder column shows it
