@@ -1,6 +1,11 @@
 use super::{
-    App, Chat, Draft, Focus, Post, REACTIONS, clean, folders::Kind, i18n::t, photo, picker::Search,
-    quote, theme::Palette,
+    App, Chat, Draft, Focus, Post, REACTIONS, clean,
+    folders::{ATTENTION, Kind, Level, numbered},
+    i18n::t,
+    photo,
+    picker::Search,
+    quote,
+    theme::Palette,
 };
 use ratatui::{
     prelude::*,
@@ -11,6 +16,8 @@ use unicode_segmentation::UnicodeSegmentation;
 pub mod markdown;
 
 pub const SPLIT: u16 = 78;
+/// Width from which the folders get a column of their own.
+const RAIL: u16 = 120;
 /// Colors of the current Omarchy theme, or the original palette without one.
 fn pal() -> Palette {
     crate::theme::current()
@@ -165,8 +172,12 @@ impl App {
         } else if self.focus == Focus::Search {
             self.draw_picker(f, main);
         } else {
-            let [side, thread] = Layout::horizontal([
-                Constraint::Length(if wide {
+            let rail = if area.width >= RAIL { 22 } else { 0 };
+            let [sections, side, thread] = Layout::horizontal([
+                Constraint::Length(rail),
+                Constraint::Length(if rail > 0 {
+                    ((area.width - rail) * 3 / 8).min(42)
+                } else if wide {
                     (area.width / 3).clamp(28, 42)
                 } else if list {
                     area.width
@@ -176,6 +187,9 @@ impl App {
                 Constraint::Min(0),
             ])
             .areas(main);
+            if !sections.is_empty() {
+                self.rail(f, sections)
+            }
             if !side.is_empty() {
                 self.sidebar(f, side, list)
             }
@@ -497,6 +511,29 @@ impl App {
             .unwrap_or(0)
             .saturating_sub(rows / 2)
             .min(list.len().saturating_sub(rows));
+        let counts: Vec<_> = if picker.folders {
+            (self.folders.iter())
+                .map(|folder| self.counts(folder.rows.iter().map(|&i| &self.chats[i])))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let keys = numbered(&self.filters);
+        // Each mark has its own column, as wide as its longest counter.
+        let mut columns = LEVELS.map(|level| {
+            let most = counts.iter().map(|c| c[level as usize]).max().unwrap_or(0);
+            if most > 0 {
+                most.to_string().len() + 2
+            } else {
+                0
+            }
+        });
+        // A narrow window drops the least important ones and keeps 12 cells for the title.
+        for level in LEVELS.into_iter().rev() {
+            if columns.iter().sum::<usize>() + 5 + 12 > inner.width.into() {
+                columns[level as usize] = 0
+            }
+        }
         for (y, n) in list.into_iter().skip(start).take(rows).enumerate() {
             let line = row(inner, gap + y as u16);
             let Some(n) = n else {
@@ -504,22 +541,28 @@ impl App {
                 continue;
             };
             let hit = &picker.hits[n];
-            let (title, unread) = if picker.folders {
-                let folder = &self.folders[hit.index];
-                (&folder.title, folder.unread)
+            let title = if picker.folders {
+                &self.folders[hit.index].title
             } else {
-                let chat = &self.chats[hit.index];
-                (&chat.title, chat.unread.max(0) as usize)
+                &self.chats[hit.index].title
             };
             let active = n == picker.selected;
             if active {
                 fill(f, line, pal().active)
             }
+            let [line, counters] = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(columns.iter().sum::<usize>() as u16),
+            ])
+            .areas(line);
             let mut spans = vec![if active {
                 " › ".fg(pal().blue).bold()
             } else {
                 "   ".into()
             }];
+            if picker.folders {
+                spans.push(key(&keys, self.folders[hit.index].id))
+            }
             let chat = (!picker.folders).then(|| &self.chats[hit.index]);
             if let Some(chat) = chat {
                 spans.extend([tag(chat), " ".into()])
@@ -547,10 +590,26 @@ impl App {
             if let Some(kind) = chat.map(kind).filter(|k| !k.is_empty()) {
                 spans.push(format!(" · {kind}").fg(pal().dim))
             }
-            if unread > 0 {
-                spans.push(format!("  {unread}").fg(pal().blue))
+            if let Some(chat) = chat.filter(|c| c.unread > 0) {
+                let quiet = chat.level(&self.scopes) == Some(Level::Quiet);
+                let color = if quiet { pal().dim } else { pal().blue };
+                spans.push(format!("  {}", chat.unread).fg(color))
             }
             f.render_widget(Line::from(spans), line);
+            if picker.folders {
+                let cells = LEVELS.map(|level| {
+                    let (count, width) =
+                        (counts[hit.index][level as usize], columns[level as usize]);
+                    let (mark, color) = mark(level);
+                    let text = if count > 0 && width > 0 {
+                        format!("{mark}{count}")
+                    } else {
+                        String::new()
+                    };
+                    format!("{text:>width$}").fg(color).bold()
+                });
+                f.render_widget(Line::from(cells.to_vec()), counters);
+            }
         }
         if !wide {
             return;
@@ -573,16 +632,28 @@ impl App {
         f.render_widget(border, preview);
         if picker.folders {
             let folder = &self.folders[index];
-            f.render_widget(
-                (t().folder_stats)(folder.rows.len(), folder.unread).fg(pal().blue),
-                row(content, 0),
-            );
+            let stats = (t().folder_stats)(folder.rows.len());
+            let [left, right] = Layout::horizontal([
+                Constraint::Length(Span::raw(stats.as_str()).width() as u16 + 2),
+                Constraint::Min(0),
+            ])
+            .areas(row(content, 0));
+            f.render_widget(stats.fg(pal().blue), left);
+            let rows = folder.rows.iter().map(|&i| &self.chats[i]);
+            f.render_widget(self.attention(rows, right.width), right);
             for (line, &i) in content.rows().skip(2).zip(&folder.rows) {
                 let chat = &self.chats[i];
+                let (mark, color) = chat.level(&self.scopes).map_or((" ", pal().dim), mark);
+                let text = chat.last.as_ref().map(|p| clean(&p.text));
                 f.render_widget(
                     Line::from(vec![
-                        if chat.unread() { "● " } else { "  " }.fg(pal().blue),
+                        tag(chat),
+                        " ".into(),
+                        mark.fg(color).bold(),
+                        " ".into(),
                         chat.title.as_str().into(),
+                        "  ".into(),
+                        text.unwrap_or_default().fg(pal().dim),
                     ]),
                     line,
                 );
@@ -637,26 +708,33 @@ impl App {
             title,
         );
         f.render_widget(count.fg(pal().dim), total);
-        f.render_widget(self.attention(r.width.saturating_sub(2)), pad(row(r, 2), 1));
+        let counters = pad(row(r, 2), 1);
+        f.render_widget(self.attention(self.chats.iter(), counters.width), counters);
         if folder.rows.is_empty() {
             return center(f, r, t().no_chats);
         }
-        let height = if r.height >= 18 { 3 } else { 2 };
-        let count = ((r.height - 3) / height).max(1) as usize;
+        // The one-line list shows the last message of the selected chat below, where there is room.
+        let foot = if self.dense && r.height >= 14 { 4 } else { 0 };
+        let height = if self.dense { 1 } else { 2 };
+        let list = Rect::new(r.x, r.y + 3, r.width, r.height - 3 - foot);
+        let count = (list.height / height).max(1) as usize;
         self.first = self
             .first
             .min(folder.row)
             .max((folder.row + 1).saturating_sub(count))
             .min(folder.rows.len().saturating_sub(count));
+        let shown = || folder.rows.iter().skip(self.first).take(count);
         let today = jiff::Zoned::now().date();
-        for (offset, &i) in folder.rows.iter().skip(self.first).take(count).enumerate() {
+        let stamp = |chat: &Chat| {
+            let last = chat.last.as_ref();
+            last.map(|p| date(p.date, today, t().short_date))
+                .unwrap_or_default()
+        };
+        let widest = shown().map(|&i| self.badge(&self.chats[i]).width()).max();
+        for (offset, &i) in shown().enumerate() {
             let chat = &self.chats[i];
-            let item = Rect::new(
-                r.x,
-                r.y + 3 + offset as u16 * height,
-                r.width,
-                2.min(r.height - 3),
-            );
+            let y = list.y + offset as u16 * height;
+            let item = Rect::new(r.x, y, r.width, height.min(list.height));
             let active = self.first + offset == folder.row;
             if active {
                 fill(f, item, pal().active);
@@ -665,94 +743,194 @@ impl App {
                 }
             }
             let muted = if active { pal().text } else { pal().dim };
-            let time = chat
-                .last
-                .as_ref()
-                .map(|p| date(p.date, today, t().short_date))
-                .unwrap_or_default();
-            let [badge, top] = Layout::horizontal([Constraint::Length(3), Constraint::Min(0)])
-                .areas(pad(row(item, 0), 2));
-            f.render_widget(tag(chat), badge);
-            let [title, stamp] =
+            let badge = self.badge(chat);
+            let level = chat.level(&self.scopes);
+            let mark = match level {
+                Some(Level::Mention) => Some("@".fg(pal().base).bg(pal().warning).bold()),
+                Some(Level::Alert) => Some("!".fg(pal().amber).bold()),
+                Some(Level::Quiet) | None => None,
+            };
+            let [initials, top] = Layout::horizontal([Constraint::Length(3), Constraint::Min(0)])
+                .areas(pad(row(item, 0), if self.dense { 1 } else { 2 }));
+            f.render_widget(tag(chat), initials);
+            if self.dense {
+                // Marks and counters keep their columns, so titles line up.
+                let [sign, title, time, counter] = Layout::horizontal([
+                    Constraint::Length(2),
+                    Constraint::Min(0),
+                    Constraint::Length(if r.width >= 32 { 7 } else { 0 }),
+                    Constraint::Length(widest.map_or(0, |w| if w > 0 { w + 1 } else { 0 }) as u16),
+                ])
+                .areas(top);
+                f.render_widget(mark.unwrap_or_default(), sign);
+                let state = if self.typing.contains_key(&chat.peer.id) {
+                    " …".fg(pal().mint).bold()
+                } else if !chat.draft.text.is_empty() || chat.draft.photo.is_some() {
+                    " ✎".fg(pal().amber)
+                } else {
+                    "".into()
+                };
+                let room = usize::from(title.width).saturating_sub(state.width());
+                let mut name = Span::raw(cut(&chat.title, room));
+                if matches!(level, Some(Level::Mention | Level::Alert)) {
+                    name = name.bold()
+                }
+                f.render_widget(Line::from(vec![name, state]), title);
+                f.render_widget(Line::from(stamp(chat)).right_aligned().fg(muted), time);
+                f.render_widget(Line::from(badge).right_aligned(), counter);
+                continue;
+            }
+            let [title, time] =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(top);
-            let mut name = Vec::new();
-            if chat.mentioned() {
-                name.extend(["@".fg(pal().base).bg(pal().warning).bold(), " ".into()])
-            } else if chat.alert(&self.scopes) {
-                name.extend(["!".fg(pal().amber).bold(), " ".into()])
+            let mut name: Vec<Span> = Vec::new();
+            if let Some(mark) = mark {
+                name.extend([mark, " ".into()])
             }
             name.push(chat.title.as_str().bold());
             if !kind(chat).is_empty() {
                 name.push(format!(" · {}", kind(chat)).fg(muted))
             }
             f.render_widget(Line::from(name), title);
-            f.render_widget(Line::from(time).right_aligned().fg(muted), stamp);
+            f.render_widget(Line::from(stamp(chat)).right_aligned().fg(muted), time);
             if item.height < 2 {
                 continue;
             }
-            let badge = if chat.unread > 0 {
-                format!(" {} ", chat.unread)
-            } else if chat.info.marked {
-                " ● ".into()
-            } else {
-                String::new()
-            };
-            let [preview, badge_area] = Layout::horizontal([
-                Constraint::Min(0),
-                Constraint::Length(badge.chars().count() as u16),
-            ])
-            .areas(Rect::new(top.x, top.y + 1, top.width, 1));
-            if !badge.is_empty() {
-                f.render_widget(badge.fg(pal().base).bg(pal().blue).bold(), badge_area)
-            }
-            if self.typing.contains_key(&chat.peer.id) {
-                f.render_widget(t().typing.fg(pal().mint).italic(), preview)
-            } else if !chat.draft.text.is_empty() || chat.draft.photo.is_some() {
-                f.render_widget(
-                    Line::from(vec![
-                        t().draft.fg(pal().amber),
-                        if chat.draft.photo.is_some() {
-                            "📎 "
-                        } else {
-                            ""
-                        }
-                        .fg(pal().amber),
-                        clean(&chat.draft.text).fg(muted),
-                    ]),
-                    preview,
-                )
-            } else if let Some(post) = &chat.last {
-                let mut spans = Vec::new();
-                if let Some(mark) = ticks(post, chat.private().then_some(chat.read_out)) {
-                    spans.extend([mark, " ".into()])
-                }
-                spans.extend([
-                    if post.out {
-                        format!("{}  ", t().you)
-                    } else {
-                        String::new()
-                    }
-                    .fg(pal().mint),
-                    if post.forward.is_some() { "↪ " } else { "" }.fg(pal().amber),
-                    clean(&post.text).fg(muted),
-                ]);
-                f.render_widget(Line::from(spans), preview)
-            }
+            let [preview, counter] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(badge.width() as u16)])
+                    .areas(Rect::new(top.x, top.y + 1, top.width, 1));
+            f.render_widget(badge, counter);
+            f.render_widget(self.preview(chat, muted), preview);
+        }
+        if foot > 0 {
+            let chat = &self.chats[folder.rows[folder.row]];
+            let area = Rect::new(r.x, list.bottom(), r.width, foot);
+            f.render_widget("─".repeat(area.width.into()).fg(pal().dim), row(area, 0));
+            let area = pad(area, 1);
+            let [title, time] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(row(area, 1));
+            let name = who(chat, title.width, pal().text, pal().dim);
+            f.render_widget(Line::from(name), title);
+            f.render_widget(Line::from(stamp(chat)).right_aligned().fg(pal().dim), time);
+            let text = Rect::new(area.x, area.y + 2, area.width, foot - 2);
+            let preview = Paragraph::new(self.preview(chat, pal().text));
+            f.render_widget(preview.wrap(Wrap { trim: true }), text);
         }
     }
 
-    /// Counters over every loaded chat, whatever the folder: chats with unread mentions
-    /// and unread unmuted chats. Labels show when they fit in `width`.
-    fn attention(&self, width: u16) -> Line<'static> {
-        let mentions = self.chats.iter().filter(|c| c.mentioned()).count();
-        let alerts = (self.chats.iter())
-            .filter(|c| c.alert(&self.scopes))
-            .count();
-        let t = t();
-        let parts = [
-            (mentions, "@", t.mentions_label, pal().warning),
-            (alerts, "!", t.alerts_label, pal().amber),
-        ];
+    /// Unread counter of a chat, or nothing. It is gray in muted chats.
+    fn badge(&self, chat: &Chat) -> Span<'static> {
+        let text = if chat.unread > 0 {
+            format!(" {} ", chat.unread)
+        } else if chat.info.marked {
+            " ● ".into()
+        } else {
+            return Span::default();
+        };
+        if chat.level(&self.scopes) == Some(Level::Quiet) {
+            text.fg(pal().dim).bg(pal().out)
+        } else {
+            text.fg(pal().base).bg(pal().blue).bold()
+        }
+    }
+
+    /// What the list tells about a chat: typing, the draft or the last message.
+    fn preview(&self, chat: &Chat, color: Color) -> Line<'static> {
+        if self.typing.contains_key(&chat.peer.id) {
+            return Line::from(t().typing.fg(pal().mint).italic());
+        }
+        let mut spans = Vec::new();
+        if !chat.draft.text.is_empty() || chat.draft.photo.is_some() {
+            spans.push(t().draft.fg(pal().amber));
+            if chat.draft.photo.is_some() {
+                spans.push("📎 ".fg(pal().amber))
+            }
+            spans.push(clean(&chat.draft.text).fg(color));
+        } else if let Some(post) = &chat.last {
+            if let Some(mark) = ticks(post, chat.private().then_some(chat.read_out)) {
+                spans.extend([mark, " ".into()])
+            }
+            if post.out {
+                spans.push(format!("{}  ", t().you).fg(pal().mint))
+            }
+            if post.forward.is_some() {
+                spans.push("↪ ".fg(pal().amber))
+            }
+            spans.push(clean(&post.text).fg(color));
+        }
+        Line::from(spans)
+    }
+
+    /// All folders beside the list on wide screens, each with its key and top counter.
+    fn rail(&self, f: &mut Frame, r: Rect) {
+        f.render_widget(t().sections.fg(pal().dim), pad(row(r, 1), 2));
+        let area = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
+        let rows = usize::from(area.height);
+        // `None` is the line before the Telegram folders and before the built-in ones.
+        let group = |i: usize| match self.folders[i].id {
+            0 | ATTENTION => 0,
+            1.. => 1,
+            _ => 2,
+        };
+        let mut list = Vec::new();
+        for i in 0..self.folders.len() {
+            if i > 0 && group(i) != group(i - 1) {
+                list.push(None)
+            }
+            list.push(Some(i))
+        }
+        if list.len() > rows {
+            list.retain(Option::is_some)
+        }
+        let at = list.iter().position(|n| *n == Some(self.folder));
+        let start = (at.unwrap_or(0).saturating_sub(rows / 2)).min(list.len().saturating_sub(rows));
+        let keys = numbered(&self.filters);
+        for (line, n) in area.rows().zip(list.into_iter().skip(start)) {
+            let Some(n) = n else {
+                f.render_widget("─".repeat(line.width.into()).fg(pal().out), line);
+                continue;
+            };
+            let folder = &self.folders[n];
+            if n == self.folder {
+                fill(f, line, pal().active);
+                f.render_widget("▎".fg(pal().blue), line);
+            }
+            let counts = self.counts(folder.rows.iter().map(|&i| &self.chats[i]));
+            let top = LEVELS.into_iter().find(|&l| counts[l as usize] > 0);
+            let counter = top.map_or(Span::default(), |level| {
+                let (mark, color) = mark(level);
+                format!(" {mark}{}", counts[level as usize])
+                    .fg(color)
+                    .bold()
+            });
+            let [name, count] = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(counter.width() as u16),
+            ])
+            .areas(pad(line, 1));
+            let title = cut(&folder.title, usize::from(name.width).saturating_sub(2));
+            let title = Line::from(vec![key(&keys, folder.id), Span::raw(title)]);
+            f.render_widget(title, name);
+            f.render_widget(counter, count);
+        }
+    }
+
+    /// Chats at each level, indexed by `Level`.
+    fn counts<'a>(&self, chats: impl Iterator<Item = &'a Chat>) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for level in chats.filter_map(|c| c.level(&self.scopes)) {
+            counts[level as usize] += 1
+        }
+        counts
+    }
+
+    /// Counters of `chats` by level. Labels show when they fit in `width`.
+    fn attention<'a>(&self, chats: impl Iterator<Item = &'a Chat>, width: u16) -> Line<'static> {
+        let counts = self.counts(chats);
+        let labels = [t().mentions_label, t().alerts_label, t().quiet_label];
+        let parts = LEVELS.map(|level| {
+            let (mark, color) = mark(level);
+            (counts[level as usize], mark, labels[level as usize], color)
+        });
         let line = |labels: bool| {
             let mut spans = Vec::new();
             for &(n, mark, label, color) in parts.iter().filter(|p| p.0 > 0) {
@@ -1096,6 +1274,24 @@ fn bubble(
     (msg, w + 2, h)
 }
 
+const LEVELS: [Level; 3] = [Level::Mention, Level::Alert, Level::Quiet];
+
+fn mark(level: Level) -> (&'static str, Color) {
+    match level {
+        Level::Mention => ("@", pal().warning),
+        Level::Alert => ("!", pal().amber),
+        Level::Quiet => ("●", pal().dim),
+    }
+}
+
+/// The key 1-9 that opens the folder `id`, or blanks.
+fn key(keys: &[i32], id: i32) -> Span<'static> {
+    match keys.iter().position(|k| *k == id) {
+        Some(n) => format!("{} ", n + 1).fg(pal().mint),
+        None => "  ".into(),
+    }
+}
+
 /// Two cells telling chats apart: initials on a color fixed by the chat id.
 fn tag(chat: &Chat) -> Span<'static> {
     let words: Vec<&str> = (chat.title.split(|c: char| !c.is_alphanumeric()))
@@ -1353,6 +1549,7 @@ mod tests {
             mention_ids: Default::default(),
             read_ids: Default::default(),
             mentions_at: 0,
+            archived_at: 0,
             opened: 0,
         }
     }
@@ -1378,7 +1575,7 @@ mod tests {
                 .push(chat(i as i64 + 1, title, kind, post(title, text)))
         }
         app.chats[1].unread = 12;
-        app.folders = crate::folders::build(&app.chats, &[], None);
+        app.folders = crate::folders::build(&app.chats, &[], &app.scopes, None);
         app.posts = Some(vec![
             post("Анна", "Тогда до встречи!"),
             post("Вы", "Да, буду к семи. Захвачу камеру."),
@@ -1654,8 +1851,9 @@ mod tests {
             .into(),
         ];
         app.rebuild_folders(None);
-        assert_eq!(app.folders[1].rows, vec![2, 0]);
-        app.switch_folder(1);
+        // Folder 1 is "Внимание".
+        assert_eq!(app.folders[2].rows, vec![2, 0]);
+        app.switch_folder(2);
         app.navigate(crate::K::Down);
         app.chats[0].draft.insert("сохранить");
         let mut chats = fixture().chats;
@@ -1721,11 +1919,9 @@ mod tests {
         assert_eq!(app.chats[0].unread, 2);
         app.confirm_read(receipt);
         assert_eq!(app.index(), Some(0));
-        assert_eq!(app.folders[0].unread, 1);
         // The read chat stays in the folder while it is open.
         assert_eq!(app.folders[app.folder].id, -1);
         assert_eq!(app.folders[app.folder].rows, [0, 1]);
-        assert_eq!(app.folders[app.folder].unread, 1);
         assert!(!app.chats[0].unread());
         assert!(render(&mut app, 120, 30).contains("Непрочитанные"));
         assert!(app.receipt.is_none());
@@ -1746,6 +1942,253 @@ mod tests {
         app.switch_folder(0);
         app.update_folders();
         assert!(app.folders.iter().all(|f| f.id != -1));
+    }
+
+    #[test]
+    fn attention_folder_holds_waiting_chats() {
+        use crate::{Live, folders::ATTENTION};
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        // Chat 1 is unread. A muted chat waits only when it has a mention.
+        app.chats[2].unread = 5;
+        app.chats[2].info.muted = true;
+        app.chats[3].info.muted = true;
+        app.live(mention(&app, 3, 20), now);
+        app.update_folders();
+        assert_eq!(app.folders[1].id, ATTENTION);
+        assert_eq!(app.folders[1].rows, [3, 1]);
+        // The open chat stays after its last mention is read, until the user moves on.
+        app.switch_folder(1);
+        app.folders[1].row = 0;
+        app.focus = Focus::History;
+        app.chats[3].unread = 0;
+        app.dirty = false;
+        let ids = vec![20];
+        app.live(Live::Contents { channel: None, ids }, now);
+        assert!(app.dirty && !app.chats[3].mentioned());
+        app.update_folders();
+        assert_eq!((app.folders[1].rows.len(), app.index()), (2, Some(3)));
+        app.focus = Focus::Chats;
+        app.navigate(crate::K::Down);
+        app.update_folders();
+        assert_eq!(app.folders[1].rows, [1]);
+        // Muting all groups by default empties the folder, which then goes away.
+        app.switch_folder(0);
+        app.chats[1].info.scoped = true;
+        app.scopes.chats = true;
+        app.update_folders();
+        assert!(app.folders.iter().all(|f| f.id != ATTENTION));
+    }
+
+    #[test]
+    fn quiet_chats_look_and_count_apart() {
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        app.chats[1].mentions = 1;
+        app.chats[2].unread = 34;
+        app.chats[2].info.muted = true;
+        app.chats[3].unread = 7;
+        app.rebuild_folders(None);
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buffer = term.backend().buffer();
+        let badge = |text: &str| {
+            let cells = buffer.content.windows(text.len());
+            let found = (cells.into_iter()).find(|w| {
+                w.iter()
+                    .map(|c| c.symbol())
+                    .eq(text.split("").filter(|s| !s.is_empty()))
+            });
+            found.unwrap()[0].bg
+        };
+        assert_eq!(badge(" 12 "), super::pal().blue);
+        assert_eq!(badge(" 34 "), super::pal().out);
+        assert_eq!(badge(" 7 "), super::pal().blue);
+        // An unmuted chat with a mention counts once, as a mention.
+        assert!(render(&mut app, 120, 30).contains("@1 упомин.  !1 со звуком  ●1 тихих"));
+        app.picker.open(app.focus, true, &app.chats, &app.folders);
+        app.focus = Focus::Search;
+        let screen = render(&mut app, 120, 30);
+        let line = |title: &str| screen.lines().find(|l| l.contains(title)).unwrap();
+        assert!(line("Все чаты").contains(" @1 !1 ●1│"));
+        assert!(line("Внимание").contains(" @1 !1   │"));
+        assert!(line("Личные").contains("       ●1│"));
+    }
+
+    #[tokio::test]
+    async fn archived_chats_stay_reachable() {
+        use crate::{K, Live, folders::ARCHIVE};
+        let client = test_client();
+        let now = tokio::time::Instant::now();
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        let peer = app.chats[1].peer.id;
+        app.live(Live::Archived(vec![(peer, true)]), now);
+        assert_eq!(app.folders[0].rows, [0, 2, 3, 4]);
+        // Only the archive and "Внимание" list it, not the unread or the group chats.
+        let holds = |app: &App| -> Vec<i32> {
+            let with = app.folders.iter().filter(|f| f.rows.contains(&1));
+            with.map(|f| f.id).collect()
+        };
+        assert_eq!(holds(&app), [super::ATTENTION, ARCHIVE]);
+        // Search finds it and opens it in the archive.
+        app.key(&client, K::Char('/')).await.unwrap();
+        assert_eq!(app.picker.hits.len(), 5);
+        app.paste("скало");
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.folders[app.folder].id, ARCHIVE);
+        assert_eq!(app.index(), Some(1));
+        // So does `n`.
+        app.key(&client, K::Char('1')).await.unwrap();
+        app.key(&client, K::Char('n')).await.unwrap();
+        assert_eq!(app.index(), Some(1));
+        // Back from the archive, the open chat stays selected.
+        app.live(Live::Archived(vec![(peer, false)]), now);
+        assert_eq!((app.index(), app.folders[0].rows.len()), (Some(1), 5));
+        assert_eq!(app.folders[app.folder].id, ARCHIVE);
+        app.key(&client, K::Char('/')).await.unwrap();
+        assert_eq!(app.picker.hits.len(), 5);
+        app.key(&client, K::Esc).await.unwrap();
+        // An open chat archived elsewhere stays in "Все чаты" until the user moves on.
+        app.reveal(1);
+        app.live(Live::Archived(vec![(peer, true)]), now);
+        assert_eq!((app.folder, app.index()), (0, Some(1)));
+        app.focus = Focus::Chats;
+        app.navigate(K::Down);
+        app.update_folders();
+        assert_eq!(app.folders[0].rows, [0, 2, 3, 4]);
+        // A chat archived while the search is open still opens as itself.
+        app.key(&client, K::Char('/')).await.unwrap();
+        app.paste("книж");
+        let peer = app.chats[3].peer.id;
+        app.live(Live::Archived(vec![(peer, true)]), now);
+        app.key(&client, K::Enter).await.unwrap();
+        assert_eq!(app.index(), Some(3));
+        // A reload started before the move does not undo it, a later one does.
+        app.since = app.bumps - 1;
+        app.set_chats(fixture().chats);
+        assert!(app.chats[3].info.archived && !app.chats[1].info.archived);
+        app.since = app.bumps;
+        app.set_chats(fixture().chats);
+        assert!(!app.chats[3].info.archived);
+        // With every chat archived the main folder is empty and nothing breaks.
+        let all = app.chats.iter().map(|c| (c.peer.id, true)).collect();
+        app.live(Live::Archived(all), now);
+        app.switch_folder(0);
+        app.update_folders();
+        assert_eq!(app.index(), None);
+        for key in ['l', 'j', 'U', 'M', 'i', 't', 'f'] {
+            let key = app.normal_key(K::Char(key));
+            app.key(&client, key).await.unwrap();
+            for (w, h) in [(16, 5), (78, 5), (120, 5), (120, 30)] {
+                render(&mut app, w, h);
+            }
+        }
+        app.key(&client, K::Esc).await.unwrap();
+        app.key(&client, K::Char('n')).await.unwrap();
+        assert_eq!(app.index(), Some(1));
+        let peer = app.chats[1].peer.id;
+        app.live(Live::Archived(vec![(peer, false)]), now);
+        assert_eq!(app.index(), Some(1));
+    }
+
+    #[test]
+    fn shorter_reload_keeps_the_last_chat_and_drafts() {
+        let mut app = fixture();
+        app.folders[0].row = 4;
+        app.chats[1].draft.insert("черновик");
+        let mut chats = fixture().chats;
+        chats.drain(0..4);
+        app.set_chats(chats);
+        assert_eq!(app.chats[app.index().unwrap()].title, "Избранное");
+        assert_eq!(app.chats.len(), 2);
+        // The chat gone from Telegram keeps its draft, but neither its message nor counters.
+        let gone = &app.chats[1];
+        assert!(gone.title == "Скалолазание" && gone.last.is_none() && !gone.unread());
+        render(&mut app, 120, 30);
+        // A message that came during the reload stays, and the list is read again.
+        app.stale = false;
+        app.live(incoming(&app, 1, 9), tokio::time::Instant::now());
+        app.set_chats(fixture().chats.drain(4..).collect());
+        assert!(app.stale && app.chats[1].last.is_some());
+        app.set_chats(fixture().chats);
+        assert_eq!(app.chats[1].draft.text, "черновик");
+        assert_eq!(app.chats[app.index().unwrap()].title, "Избранное");
+    }
+
+    #[test]
+    fn folder_titles_fit_a_narrow_picker() {
+        let mut app = fixture();
+        app.chats[0].mentions = 1;
+        app.chats[2].unread = 1;
+        app.chats[2].info.muted = true;
+        app.rebuild_folders(None);
+        app.picker
+            .open(Focus::Chats, true, &app.chats, &app.folders);
+        app.focus = Focus::Search;
+        assert!(render(&mut app, 16, 20).contains("Все чаты"));
+        assert!(render(&mut app, 40, 20).contains("@1 !1 ●1"));
+    }
+
+    #[tokio::test]
+    async fn digits_open_fixed_folders() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.key(&client, K::Char('4')).await.unwrap();
+        assert_eq!(app.folders[app.folder].title, "Группы");
+        assert!(app.focus == Focus::Chats);
+        // Reading everything removes "Внимание" and moves the rest, the digits stay.
+        app.chats[1].unread = 0;
+        app.update_folders();
+        app.key(&client, K::Char('3')).await.unwrap();
+        assert_eq!(app.folders[app.folder].title, "Личные");
+        for empty in ['2', '9'] {
+            app.key(&client, K::Char(empty)).await.unwrap();
+            assert!(app.status.contains("пуст"));
+            assert_eq!(app.folders[app.folder].title, "Личные");
+        }
+        // The folder column shows the same digits, and only when there is room.
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("▎3 Личные") && screen.contains(" 4 Группы"));
+        assert!(!render(&mut app, 119, 30).contains("4 Группы"));
+        app.focus = Focus::Write;
+        app.key(&client, K::Char('4')).await.unwrap();
+        assert_eq!(app.folders[app.folder].title, "Личные");
+    }
+
+    #[tokio::test]
+    async fn one_line_list_is_remembered() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        let file = std::env::temp_dir().join(format!("tgtui-dense-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        app.dense_file = Some(file.clone());
+        let two = render(&mut app, 80, 24);
+        assert!(two.contains("Кто идёт"));
+        let key = app.normal_key(K::Char('е'));
+        app.key(&client, key).await.unwrap();
+        assert!(app.dense && file.exists());
+        app.chats[2].draft.insert("черновик");
+        let one = render(&mut app, 80, 24);
+        let rows: Vec<_> = one.lines().skip(3).take(5).collect();
+        for (row, chat) in rows.iter().zip(&app.chats) {
+            assert!(row.contains(&chat.title), "{row}")
+        }
+        assert!(rows[1].contains("! Скалолазание") && rows[1].contains(" 12 "));
+        assert!(rows[2].contains("Дима ✎"));
+        // Only the selected chat shows its last message.
+        assert!(one.contains("Тогда до встречи!") && !one.contains("Кто идёт"));
+        for (w, h) in [(16, 5), (28, 14), (80, 13), (200, 60)] {
+            render(&mut app, w, h);
+        }
+        app.key(&client, K::Char('t')).await.unwrap();
+        assert!(!app.dense && !file.exists());
+        // A choice that cannot be saved is not applied.
+        app.dense_file = Some(file.join("missing"));
+        assert!(app.key(&client, K::Char('t')).await.is_err() && !app.dense);
     }
 
     #[tokio::test]
@@ -3258,9 +3701,12 @@ mod tests {
         let _en = scoped(Lang::En);
         let client = test_client();
         let mut app = fixture();
-        app.folders = crate::folders::build(&app.chats, &[], None);
+        app.folders = crate::folders::build(&app.chats, &[], &app.scopes, None);
         let titles: Vec<_> = app.folders.iter().map(|f| f.title.as_str()).collect();
-        assert_eq!(titles, ["All chats", "Unread", "Private", "Groups"]);
+        assert_eq!(
+            titles,
+            ["All chats", "Attention", "Unread", "Private", "Groups"]
+        );
         let screen = render(&mut app, 120, 24);
         // Chat titles and messages stay as sent, only the client's labels change.
         assert!(screen.contains("All chats") && screen.contains("Скалолазание"));
@@ -3293,7 +3739,7 @@ mod tests {
         app.focus = Focus::Chats;
         app.key(&client, K::Char('f')).await.unwrap();
         let screen = render(&mut app, 120, 24);
-        assert!(screen.contains("Folders") && screen.contains("5 chats · 1 unread"));
+        assert!(screen.contains("Folders") && screen.contains("5 chats  !1 notifying"));
         assert!(render(&mut app, 40, 4).contains("Enlarge window"));
         // The warning fits the narrowest window that shows it.
         assert!(render(&mut app, 15, 8).contains("Enlarge window"));
@@ -3310,7 +3756,7 @@ mod tests {
             .open(Focus::Chats, true, &app.chats, &app.folders);
         app.picker.selected = 0;
         let screen = render(&mut app, 120, 24);
-        assert!(screen.contains("Папки") && screen.contains("5 чатов · 1 непрочит."));
+        assert!(screen.contains("Папки") && screen.contains("5 чатов  !1 со звуком"));
     }
 
     #[test]
@@ -4114,7 +4560,7 @@ mod tests {
         let screen = render(&mut app, 96, 30);
         assert!(screen.contains("@ Книжный клуб"));
         assert!(screen.contains("! Скалолазание"));
-        assert!(screen.contains("@1 упомин.  !1 с уведомл."));
+        assert!(screen.contains("@1 упомин.  !1 со звуком"));
         // The counters cover every loaded chat, not just the current folder.
         app.folder = app
             .folders
@@ -4122,7 +4568,7 @@ mod tests {
             .position(|f| f.title == "Личные")
             .unwrap();
         let screen = render(&mut app, 96, 30);
-        assert!(!screen.contains("Скалолазание") && screen.contains("@1 упомин.  !1 с уведомл."));
+        assert!(!screen.contains("Скалолазание") && screen.contains("@1 упомин.  !1 со звуком"));
         // Narrow lists keep only the marks.
         app.focus = Focus::Chats;
         let narrow = render(&mut app, 24, 20);

@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- New "Attention" folder with every chat that has a mention or an unmuted unread message
+- Unread counters of muted chats without mentions are gray, and each chat is counted once: `@`, `!` or `●`
+- The folder picker shows these counters for every folder
+- Keys 1-9 open folders, and a folder keeps its digit when others become empty
+- Terminals from 120 columns wide show all folders in a column of their own
+- The chat list has no blank lines, and `t` switches it to one line per chat
+- Archived chats are only in "Archive", "Attention" and the Telegram folders that include them; search and `n` still find them
+- Archiving a chat on another device shows up at once
+- Fixed a crash when a reload brings fewer chats, and a lost draft when it lacks the chat
+
 ## [0.3.1] - 2026-12-30
 
 - Photo previews in the chat are real pictures in Kitty and herdr instead of colored blocks

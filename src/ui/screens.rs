@@ -177,7 +177,7 @@ fn mock(ru: bool) -> App {
         chat.opened = 5 - i as u64;
         app.chats.push(chat);
     }
-    app.folders = crate::folders::build(&app.chats, &[], None);
+    app.folders = crate::folders::build(&app.chats, &[], &app.scopes, None);
     let reaction = |emoji: &str| Reaction {
         emoji: emoji.into(),
         custom: None,
@@ -249,7 +249,7 @@ fn screens() {
     for (lang, code, query) in [(Lang::En, "en", "clb"), (Lang::Ru, "ru", "кл")] {
         let _lang = i18n::scoped(lang);
         let mut app = mock(lang == Lang::Ru);
-        save(&format!("chat.{code}"), 112, 36, &mut |f| app.draw(f));
+        save(&format!("chat.{code}"), 124, 36, &mut |f| app.draw(f));
         app.picker.open(app.focus, false, &app.chats, &app.folders);
         app.focus = Focus::Search;
         app.paste(query);
