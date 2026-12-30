@@ -934,6 +934,7 @@ impl App {
         if focused {
             self.receipt = self.visible_receipt(self.bottom + cards.len());
         }
+        self.visible = self.bottom..self.bottom + cards.len();
         let mut y = body.bottom();
         for (offset, (mut msg, w, h)) in cards.into_iter().enumerate() {
             if y <= body.y {
@@ -1008,7 +1009,7 @@ fn post_lines<'a>(post: &'a Post, lines: &mut Vec<Line<'a>>, width: u16, height:
     }
     let caption: String = post.source.chars().filter(crate::printable).collect();
     if let Some(preview) = &post.preview {
-        lines.extend(photo::lines(preview, width.min(38), height));
+        lines.extend(photo::lines(preview, width.min(photo::COLUMNS), height));
         // The picture replaces the media label in `text`, so only the caption follows.
         if !caption.is_empty() {
             lines.extend(post.format.lines(&post.source))
@@ -1083,7 +1084,7 @@ fn bubble(
         lines.push(Line::from(format!("↩ {reply}")).fg(pal().blue))
     }
     let max = (width.saturating_mul(4) / 5).clamp(10, 76).min(width - 4);
-    post_lines(post, &mut lines, max, 9);
+    post_lines(post, &mut lines, max, photo::ROWS);
     let w = lines
         .iter()
         .map(Line::width)
@@ -1472,7 +1473,7 @@ mod tests {
         );
         let mut app = fixture();
         let post = &mut app.posts.as_mut().unwrap()[0];
-        post.preview = photo::preview(&Media::Photo(photo.clone()));
+        post.preview = photo::preview(&Media::Photo(photo.clone())).map(Into::into);
         post.text = "▧ Фото  Подпись".into();
         post.source = "Подпись".into();
         let screen = render(&mut app, 90, 26);

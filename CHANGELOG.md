@@ -2,6 +2,10 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Photo previews in the chat are real pictures in Kitty and herdr instead of colored blocks
+
 ## [0.3.0] - 2026-12-29
 
 - Chat search also looks in the messages of all chats and opens the chat at the found message

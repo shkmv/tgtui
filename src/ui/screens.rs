@@ -224,7 +224,7 @@ fn mock(ru: bool) -> App {
             post
         })
         .collect();
-    posts[0].preview = Some(landscape());
+    posts[0].preview = Some(landscape().into());
     posts[0].reactions = vec![reaction("🔥")];
     posts[2].reactions = vec![reaction("👍")];
     posts[3].reply = Some(Some(3));

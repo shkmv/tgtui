@@ -306,7 +306,7 @@ struct Post {
     source: String,
     format: ui::markdown::Format,
     photo: Option<Media>,
-    preview: Option<image::DynamicImage>,
+    preview: Option<Arc<image::DynamicImage>>,
     /// Incoming message that mentions the user or replies to them.
     mentioned: bool,
     /// The mention is still unread in Telegram.
@@ -399,7 +399,8 @@ impl From<Message> for Post {
             preview: media
                 .as_ref()
                 .filter(|m| photo::supported(m))
-                .and_then(photo::preview),
+                .and_then(photo::preview)
+                .map(Arc::new),
             photo: media.filter(photo::supported),
             reactions: reactions(&m),
             forward: forward_label(m),
@@ -1371,6 +1372,10 @@ struct App {
     receipt: Option<Receipt>,
     scroll: u16,
     image: Option<image::DynamicImage>,
+    /// Sharp previews by photo id for native graphics, empty for a failed download.
+    thumbs: HashMap<i64, Option<Arc<image::DynamicImage>>>,
+    /// Posts on screen, kept by drawing.
+    visible: Range<usize>,
     status: String,
     pending_g: bool,
     summaries: PathBuf,
@@ -1395,6 +1400,31 @@ struct App {
 }
 
 impl App {
+    /// Reloaded history brings back the blurry previews.
+    fn sharpen(&mut self) {
+        for post in self.posts.iter_mut().flatten() {
+            if post.preview.is_some()
+                && let Some(id) = post.photo.as_ref().and_then(photo::id)
+                && let Some(Some(image)) = self.thumbs.get(&id)
+            {
+                post.preview = Some(image.clone())
+            }
+        }
+    }
+    /// Next photo on screen that still has a blurry preview.
+    fn blurry(&self) -> Option<(i64, Media)> {
+        let posts = self.posts.as_ref()?;
+        let mut posts = posts
+            .iter()
+            .skip(self.visible.start)
+            .take(self.visible.len());
+        posts.find_map(|post| {
+            // Spoilers and self-destructing photos have no preview.
+            let media = post.photo.as_ref().filter(|_| post.preview.is_some())?;
+            let id = photo::id(media).filter(|id| !self.thumbs.contains_key(id))?;
+            Some((id, media.clone()))
+        })
+    }
     fn index(&self) -> Option<usize> {
         let folder = self.folders.get(self.folder)?;
         folder.rows.get(folder.row).copied()
@@ -2526,14 +2556,14 @@ impl App {
                 K::PageUp => self.scroll = self.scroll.saturating_sub(1),
                 K::Enter if let Some(posts) = &self.posts => {
                     if let Some(media) = posts.get(self.selected).and_then(|p| p.photo.clone()) {
-                        match photo::load(client, media).await {
+                        match photo::load(client, &media).await {
                             Ok(image) => {
                                 let post = &mut self.posts.as_mut().unwrap()[self.selected];
-                                post.preview = Some(image.thumbnail(96, 96));
+                                post.preview = Some(Arc::new(photo::shrink(&image)));
                                 self.image = Some(image);
                             }
                             Err(e) => {
-                                self.image = posts[self.selected].preview.clone();
+                                self.image = posts[self.selected].preview.as_deref().cloned();
                                 self.status = if self.image.is_some() {
                                     format!("{} · {e}", t().thumbnail_only)
                                 } else {
@@ -2742,10 +2772,15 @@ impl App {
         let mut queued = VecDeque::new();
         let mut reading: Option<tokio::task::JoinHandle<Result<Receipt>>> = None;
         let mut retry = Instant::now();
+        let mut thumb: Option<(i64, tokio::task::JoinHandle<Result<_>>)> = None;
         let mut watch = theme::Watch::from_env();
         watch.tick(Instant::now());
         'draw: loop {
-            let size = self.image.as_ref().and_then(|_| photo::kitty_size());
+            let size = photo::kitty_size();
+            let native = size.is_some();
+            photo::begin(size.as_ref());
+            self.sharpen();
+            let size = size.filter(|_| self.image.is_some());
             let fit = (size.as_ref()).map(|s| (s.columns, s.rows, s.width, s.height));
             // Kitty keeps the photo, so a redraw for a live event does not send it again.
             let resend = fit != shown;
@@ -2754,6 +2789,7 @@ impl App {
             }
             shown = fit;
             terminal.draw(|f| self.draw_frame(f, fit.is_some()))?;
+            photo::sweep()?;
             if resend && let (Some(image), Some(size)) = (&self.image, size) {
                 photo::kitty(&mut io::stdout().lock(), image, size)?;
             }
@@ -2822,6 +2858,27 @@ impl App {
                     let (query, job) = self.search.take().unwrap();
                     self.searched(&query, job.await?);
                     continue 'draw;
+                }
+                if thumb.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+                    let (id, job) = thumb.take().unwrap();
+                    // shortcut: a cleared cache downloads again, evict by age if that is noticeable.
+                    if self.thumbs.len() >= 200 {
+                        self.thumbs.clear()
+                    }
+                    // The blurry preview stays after a failure, Enter still opens the photo.
+                    self.thumbs.insert(id, job.await?.ok().map(Arc::new));
+                    continue 'draw;
+                }
+                if native
+                    && thumb.is_none()
+                    && let Some((id, media)) = self.blurry()
+                {
+                    let request = photo::sharp(client.clone(), media);
+                    let job =
+                        tokio::spawn(
+                            async move { timeout(Duration::from_secs(20), request).await? },
+                        );
+                    thumb = Some((id, job));
                 }
                 if self.expire_typing(now) {
                     continue 'draw;
@@ -3136,6 +3193,8 @@ async fn main() -> Result<()> {
         }));
     }
     let result = app.run(&mut terminal, client, live).await;
+    photo::begin(None);
+    let _ = photo::sweep();
     if app.image.is_some() && photo::kitty_size().is_some() {
         let _ = photo::clear_kitty();
     }

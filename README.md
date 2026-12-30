@@ -43,7 +43,7 @@ cd tgtui
 
 Run it again after `git pull` to update. `./install.sh --uninstall` removes the program and keeps your data.
 
-Photos need a terminal with true color; Kitty shows them in full quality, also inside herdr. Pasting images needs `wl-clipboard` (Wayland) or `xclip` (X11).
+Photos need a terminal with true color; Kitty shows them and their previews in full quality, also inside herdr. Pasting images needs `wl-clipboard` (Wayland) or `xclip` (X11).
 
 ## First run
 
