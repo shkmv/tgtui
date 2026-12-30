@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-30
 
 - The folder name above the chat list is hidden when the folder column shows it
 
@@ -47,6 +47,7 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.4.1]: https://github.com/shkmv/tgtui/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shkmv/tgtui/releases/tag/v0.4.0
 [0.3.1]: https://github.com/shkmv/tgtui/releases/tag/v0.3.1
 [0.3.0]: https://github.com/shkmv/tgtui/releases/tag/v0.3.0
