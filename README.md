@@ -57,7 +57,7 @@ The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=r
 
 | Key | Action |
 | --- | --- |
-| j / k, h / l | Move, switch between chats and messages |
+| j / k, h / l | Move, switch between folders, chats and messages |
 | Ctrl+P, Space or / | Find a chat by title or by its messages |
 | f, [ and ], 1-9 | Pick a folder, previous and next folder, folder by its digit |
 | n | Next chat with a mention or an unmuted unread message |
