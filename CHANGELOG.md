@@ -2,6 +2,10 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `h` or ← in the chat list goes to the folder column, where the arrows pick a folder; narrow windows open the folder picker
+
 ## [0.4.2] - 2026-12-30
 
 - "Attention" stays in the folder list when it is empty, so the digits have no gap

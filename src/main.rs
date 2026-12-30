@@ -888,8 +888,8 @@ fn ctrl_key(focus: Focus, code: K) -> K {
     match (focus, code) {
         (Focus::Search, K::Char('n' | 'j' | 'т' | 'о')) => K::Down,
         (Focus::Search, K::Char('p' | 'k' | 'з' | 'л')) => K::Up,
-        (Focus::Chats | Focus::History, K::Char('p' | 'з')) => K::Char('/'),
-        (Focus::Chats | Focus::History, K::Char('z' | 'я')) => UNSEND,
+        (Focus::Folders | Focus::Chats | Focus::History, K::Char('p' | 'з')) => K::Char('/'),
+        (Focus::Folders | Focus::Chats | Focus::History, K::Char('z' | 'я')) => UNSEND,
         (Focus::History | Focus::Write, K::Char('x' | 'ч')) => UNREPLY,
         (Focus::Write, K::Char('e' | 'у')) => EDITOR,
         (Focus::Write, K::Char('o' | 'щ')) => ATTACH,
@@ -1336,6 +1336,8 @@ impl Bell {
 enum Focus {
     #[default]
     Chats,
+    /// The folder column of a wide window.
+    Folders,
     Search,
     History,
     Write,
@@ -1368,6 +1370,10 @@ struct App {
     /// Private chats with a typing peer and the moment the status expires.
     typing: HashMap<PeerId, Instant>,
     first: usize,
+    /// The last frame had room for the folder column.
+    column: bool,
+    /// Id of the folder that was open when the folder column got the focus.
+    came: i32,
     /// One line per chat in the list.
     dense: bool,
     /// Exists while `dense` is on, so the choice outlives a restart.
@@ -1922,7 +1928,7 @@ impl App {
     }
     /// What Ctrl+Z takes back right now.
     fn undoable(&self) -> Option<&Undo> {
-        let normal = matches!(self.focus, Focus::Chats | Focus::History) && !self.overlay();
+        let normal = !matches!(self.focus, Focus::Search | Focus::Write) && !self.overlay();
         (self.undo.as_ref()).filter(|u| normal && Instant::now() < u.until)
     }
     /// Applies the answer to the deletion. A failed one can be repeated, deleting twice is safe.
@@ -2449,7 +2455,13 @@ impl App {
             return self.undone(result);
         }
         let index = self.index();
-        if matches!(self.focus, Focus::Chats | Focus::History) {
+        // Without the folder column its place is taken by the folder window.
+        let key = if key == K::Left && self.focus == Focus::Chats && !self.column {
+            K::Char('f')
+        } else {
+            key
+        };
+        if matches!(self.focus, Focus::Folders | Focus::Chats | Focus::History) {
             match key {
                 K::Char('/' | ' ' | 'f' | 'а') => {
                     self.picker.open(
@@ -2496,7 +2508,10 @@ impl App {
                     }
                     return Ok(());
                 }
-                K::Char('i' | 'a') if let Some(i) = index => {
+                K::Char('i' | 'a')
+                    if self.focus != Focus::Folders
+                        && let Some(i) = index =>
+                {
                     if key == K::Char('a') {
                         self.chats[i].draft.key(K::End)
                     }
@@ -2605,7 +2620,32 @@ impl App {
                     }
                 }
             },
+            Focus::Folders => {
+                let last = self.folders.len() - 1;
+                let to = match key {
+                    K::Up => self.folder.checked_sub(1).unwrap_or(last),
+                    K::Down if self.folder == last => 0,
+                    K::Down => self.folder + 1,
+                    K::Home => 0,
+                    K::End => last,
+                    K::Esc => (self.folders.iter())
+                        .position(|f| f.id == self.came)
+                        .unwrap_or(self.folder),
+                    _ => self.folder,
+                };
+                if to != self.folder {
+                    self.switch_folder(to);
+                    self.focus = Focus::Folders;
+                }
+                if matches!(key, K::Enter | K::Right | K::Tab | K::Esc) {
+                    self.focus = Focus::Chats
+                }
+            }
             Focus::Chats => match key {
+                K::Left => {
+                    self.came = self.folders[self.folder].id;
+                    self.focus = Focus::Folders
+                }
                 K::Enter | K::Right | K::Tab if index.is_some() => self.focus = Focus::History,
                 K::Char('r') | K::F(5) => self.dialogs(client).await?,
                 K::Char('t') => self.toggle_dense()?,
@@ -3081,7 +3121,7 @@ impl App {
                         self.normal_key(k.code)
                     };
                     if ctrl_c(&k)
-                        || matches!(self.focus, Focus::Chats | Focus::History)
+                        || !matches!(self.focus, Focus::Search | Focus::Write)
                             && !self.overlay()
                             && code == K::Char('q')
                     {

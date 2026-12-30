@@ -163,6 +163,10 @@ impl App {
         }
         let [main, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        self.column = area.width >= RAIL;
+        if self.focus == Focus::Folders && !self.column {
+            self.focus = Focus::Chats
+        }
         let list = self.focus == Focus::Chats;
         let wide = area.width >= SPLIT;
         if let Some(image) = &self.image {
@@ -172,7 +176,7 @@ impl App {
         } else if self.focus == Focus::Search {
             self.draw_picker(f, main);
         } else {
-            let rail = if area.width >= RAIL { 22 } else { 0 };
+            let rail = if self.column { 22 } else { 0 };
             let [sections, side, thread] = Layout::horizontal([
                 Constraint::Length(rail),
                 Constraint::Length(if rail > 0 {
@@ -211,6 +215,7 @@ impl App {
             match self.focus {
                 _ if self.forward.is_some() => (" FORWARD ", pal().mint),
                 Focus::Write => (" INSERT ", pal().mint),
+                Focus::Folders => (" FOLDERS ", pal().mint),
                 Focus::Search if self.picker.folders => (" FOLDERS ", pal().mint),
                 Focus::Search => (" SEARCH ", pal().amber),
                 _ => (" NORMAL ", pal().blue),
@@ -229,6 +234,7 @@ impl App {
             match self.focus {
                 _ if self.confirming() => t.hint_forward,
                 Focus::Search if self.forward.is_some() => t.hint_forward_pick,
+                Focus::Folders => t.hint_folders,
                 Focus::Chats => t.hint_chats,
                 Focus::Search => t.hint_search,
                 Focus::History if self.react.is_some() => t.hint_react,
@@ -279,8 +285,9 @@ impl App {
         } else {
             let hints = help
                 .split("   ")
-                // The folder column makes the folder window needless, though the key still works.
-                .filter(|s| area.width < RAIL || !s.starts_with("f "))
+                // `h` goes to the folder column, or `f` opens the folder window without it.
+                .filter(|s| !(self.column && s.starts_with("f ")))
+                .filter(|s| self.column || self.focus != Focus::Chats || !s.starts_with("h "))
                 .flat_map(|s| {
                     let (key, action) = s.split_once(' ').unwrap();
                     [
@@ -875,7 +882,13 @@ impl App {
     fn rail(&self, f: &mut Frame, r: Rect) {
         let loading = if self.more.is_some() { "…" } else { "" };
         let heading = format!("{}{loading}", t().sections);
-        f.render_widget(heading.fg(pal().dim), pad(row(r, 1), 2));
+        let focused = self.focus == Focus::Folders;
+        let heading = if focused {
+            heading.fg(pal().blue).bold()
+        } else {
+            heading.fg(pal().dim)
+        };
+        f.render_widget(heading, pad(row(r, 1), 2));
         let area = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3));
         let rows = usize::from(area.height);
         // `None` is the line before the Telegram folders and before the built-in ones.
@@ -905,7 +918,7 @@ impl App {
             let folder = &self.folders[n];
             if n == self.folder {
                 fill(f, line, pal().active);
-                f.render_widget("▎".fg(pal().blue), line);
+                f.render_widget("▎".fg(if focused { pal().blue } else { pal().dim }), line);
             }
             let counts = self.counts(folder.rows.iter().map(|&i| &self.chats[i]));
             let top = LEVELS.into_iter().find(|&l| counts[l as usize] > 0);
@@ -2218,6 +2231,45 @@ mod tests {
         app.focus = Focus::Write;
         app.key(&client, K::Char('4')).await.unwrap();
         assert_eq!(app.folders[app.folder].title, "Личные");
+    }
+
+    #[tokio::test]
+    async fn arrows_walk_the_folder_column() {
+        use crate::K;
+        let client = test_client();
+        let mut app = fixture();
+        app.focus = Focus::Chats;
+        let title = |app: &App| app.folders[app.folder].title.clone();
+        assert!(render(&mut app, 140, 30).contains("h папки"));
+        app.key(&client, K::Left).await.unwrap();
+        assert!(app.focus == Focus::Folders);
+        assert!(render(&mut app, 140, 30).contains(" FOLDERS "));
+        // Up from the first folder wraps to the last one, whose chats show at once.
+        app.key(&client, K::Up).await.unwrap();
+        assert_eq!(app.folder, app.folders.len() - 1);
+        assert!(app.focus == Focus::Folders);
+        // Keys for a chat do not act from here.
+        app.key(&client, K::Char('i')).await.unwrap();
+        assert!(app.focus == Focus::Folders);
+        app.key(&client, K::Right).await.unwrap();
+        assert!(app.focus == Focus::Chats && app.folder == app.folders.len() - 1);
+        // Esc brings back the folder that was open before.
+        let before = title(&app);
+        app.key(&client, K::Left).await.unwrap();
+        app.key(&client, K::Down).await.unwrap();
+        assert_eq!(app.folder, 0);
+        app.key(&client, K::Down).await.unwrap();
+        app.update_folders();
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.focus == Focus::Chats && title(&app) == before);
+        // The column went away with the wide window, `h` opens the folder window instead.
+        app.key(&client, K::Left).await.unwrap();
+        assert!(!render(&mut app, 119, 30).contains(" FOLDERS "));
+        assert!(app.focus == Focus::Chats);
+        app.key(&client, K::Left).await.unwrap();
+        assert!(app.focus == Focus::Search && app.picker.folders);
+        app.key(&client, K::Esc).await.unwrap();
+        assert!(app.focus == Focus::Chats);
     }
 
     #[tokio::test]
