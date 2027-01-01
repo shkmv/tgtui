@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.4] - 2027-01-01
 
 - A calmer chat list: blank lines between chats, bold titles only for chats with `@` or `!`, colored initials without a fill, no "group", "channel" or "bot" after the title
 - Muted unread chats are counted only in the folder picker, and the folder column shows both `@` and `!`
@@ -63,6 +63,7 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.4.4]: https://github.com/shkmv/tgtui/releases/tag/v0.4.4
 [0.4.3]: https://github.com/shkmv/tgtui/releases/tag/v0.4.3
 [0.4.2]: https://github.com/shkmv/tgtui/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shkmv/tgtui/releases/tag/v0.4.1
