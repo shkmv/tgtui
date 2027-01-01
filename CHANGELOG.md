@@ -2,6 +2,12 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- A calmer chat list: blank lines between chats, bold titles only for chats with `@` or `!`, colored initials without a fill, no "group", "channel" or "bot" after the title
+- Muted unread chats are counted only in the folder picker, and the folder column shows both `@` and `!`
+- No counters above the chat list next to the folder column, and the recipient above the input only while writing
+
 ## [0.4.3] - 2026-12-30
 
 - `h` or ← in the chat list goes to the folder column, where the arrows pick a folder; narrow windows open the folder picker

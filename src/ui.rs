@@ -720,22 +720,24 @@ impl App {
             );
             f.render_widget(count.fg(pal().dim), total);
         }
-        let counters = pad(row(r, if rail { 1 } else { 2 }), 1);
-        // The folder column counts the other folders, so there the line is about the open one.
-        let counted = if rail {
-            self.attention(folder.rows.iter().map(|&i| &self.chats[i]), counters.width)
-        } else {
-            self.attention(self.chats.iter(), counters.width)
-        };
-        f.render_widget(counted, counters);
+        // The folder column has the counters too.
+        let head = if rail { 1 } else { 3 };
+        if !rail {
+            let counters = pad(row(r, 2), 1);
+            let loud = |c: &&Chat| c.level(&self.scopes) != Some(Level::Quiet);
+            let counted = self.attention(self.chats.iter().filter(loud), counters.width);
+            f.render_widget(counted, counters);
+        }
         if folder.rows.is_empty() {
             return center(f, r, t().no_chats);
         }
         // The one-line list shows the last message of the selected chat below, where there is room.
         let foot = if self.dense && r.height >= 14 { 4 } else { 0 };
         let height = if self.dense { 1 } else { 2 };
-        let list = Rect::new(r.x, r.y + 3, r.width, r.height - 3 - foot);
-        let count = (list.height / height).max(1) as usize;
+        let list = Rect::new(r.x, r.y + head, r.width, r.height - head - foot);
+        // A blank line between chats, unless the window is low.
+        let gap = u16::from(!self.dense && list.height >= 18);
+        let count = ((list.height + gap) / (height + gap)).max(1) as usize;
         self.first = self
             .first
             .min(folder.row)
@@ -751,7 +753,7 @@ impl App {
         let widest = shown().map(|&i| self.badge(&self.chats[i]).width()).max();
         for (offset, &i) in shown().enumerate() {
             let chat = &self.chats[i];
-            let y = list.y + offset as u16 * height;
+            let y = list.y + offset as u16 * (height + gap);
             let item = Rect::new(r.x, y, r.width, height.min(list.height));
             let active = self.first + offset == folder.row;
             if active {
@@ -770,7 +772,11 @@ impl App {
             };
             let [initials, top] = Layout::horizontal([Constraint::Length(3), Constraint::Min(0)])
                 .areas(pad(row(item, 0), if self.dense { 1 } else { 2 }));
-            f.render_widget(tag(chat), initials);
+            // Colored letters only: a column of filled tags outshines the titles.
+            let tag = tag(chat);
+            let color = tag.style.bg.unwrap();
+            f.render_widget(tag.content.fg(color).bold(), initials);
+            let waits = matches!(level, Some(Level::Mention | Level::Alert));
             if self.dense {
                 // Marks and counters keep their columns, so titles line up.
                 let [sign, title, time, counter] = Layout::horizontal([
@@ -790,7 +796,7 @@ impl App {
                 };
                 let room = usize::from(title.width).saturating_sub(state.width());
                 let mut name = Span::raw(cut(&chat.title, room));
-                if matches!(level, Some(Level::Mention | Level::Alert)) {
+                if waits {
                     name = name.bold()
                 }
                 f.render_widget(Line::from(vec![name, state]), title);
@@ -801,13 +807,12 @@ impl App {
             let [title, time] =
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).areas(top);
             let mut name: Vec<Span> = Vec::new();
-            if let Some(mark) = mark {
-                name.extend([mark, " ".into()])
+            if let Some(mark) = &mark {
+                name.extend([mark.clone(), " ".into()])
             }
-            name.push(chat.title.as_str().bold());
-            if !kind(chat).is_empty() {
-                name.push(format!(" · {}", kind(chat)).fg(muted))
-            }
+            let room = usize::from(title.width).saturating_sub(if mark.is_some() { 3 } else { 1 });
+            let title_text = Span::raw(cut(&chat.title, room));
+            name.push(if waits { title_text.bold() } else { title_text });
             f.render_widget(Line::from(name), title);
             f.render_widget(Line::from(stamp(chat)).right_aligned().fg(muted), time);
             if item.height < 2 {
@@ -845,7 +850,7 @@ impl App {
             return Span::default();
         };
         if chat.level(&self.scopes) == Some(Level::Quiet) {
-            text.fg(pal().dim).bg(pal().out)
+            text.fg(pal().dim)
         } else {
             text.fg(pal().base).bg(pal().blue).bold()
         }
@@ -878,7 +883,7 @@ impl App {
         Line::from(spans)
     }
 
-    /// All folders beside the list on wide screens, each with its key and top counter.
+    /// All folders beside the list on wide screens, each with its key and counters.
     fn rail(&self, f: &mut Frame, r: Rect) {
         let loading = if self.more.is_some() { "…" } else { "" };
         let heading = format!("{}{loading}", t().sections);
@@ -921,13 +926,16 @@ impl App {
                 f.render_widget("▎".fg(if focused { pal().blue } else { pal().dim }), line);
             }
             let counts = self.counts(folder.rows.iter().map(|&i| &self.chats[i]));
-            let top = LEVELS.into_iter().find(|&l| counts[l as usize] > 0);
-            let counter = top.map_or(Span::default(), |level| {
-                let (mark, color) = mark(level);
-                format!(" {mark}{}", counts[level as usize])
-                    .fg(color)
-                    .bold()
-            });
+            // Muted chats are left to the folder window: here they would mark every folder.
+            let loud = [Level::Mention, Level::Alert].into_iter();
+            let counter: Line = (loud.filter(|&l| counts[l as usize] > 0))
+                .map(|level| {
+                    let (mark, color) = mark(level);
+                    format!(" {mark}{}", counts[level as usize])
+                        .fg(color)
+                        .bold()
+                })
+                .collect();
             let [name, count] = Layout::horizontal([
                 Constraint::Min(0),
                 Constraint::Length(counter.width() as u16),
@@ -1077,12 +1085,12 @@ impl App {
         f.render_widget(Line::from(title), pad(row(head, 1), 2));
         let read_out = chat.private().then_some(chat.read_out);
         let field = pad(input, 2).inner(Margin::new(0, if input.height > 2 { 1 } else { 0 }));
-        // The recipient stays next to the text, the row is blank padding otherwise.
-        if input.height > 2 {
+        // The recipient shows next to the text while writing, the row is blank padding otherwise.
+        if input.height > 2 && writing {
             let area = pad(input, 3);
             let mut to = vec!["→ ".fg(pal().blue)];
-            let color = if writing { pal().text } else { pal().dim };
-            to.extend(who(chat, area.width.saturating_sub(2), color, pal().amber));
+            let room = area.width.saturating_sub(2);
+            to.extend(who(chat, room, pal().text, pal().amber));
             f.render_widget(Line::from(to), row(area, 0));
         }
         fill(f, field, if writing { pal().active } else { pal().panel });
@@ -2010,10 +2018,8 @@ mod tests {
         assert!(app.folders[1].rows.is_empty());
         let screen = render(&mut app, 120, 30);
         assert!(screen.contains("2 Внимание"));
-        // The line above the list counts the open folder beside the folder column.
-        assert!(screen.contains("●2 тихих"));
-        app.switch_folder(1);
-        assert!(!render(&mut app, 120, 30).contains("тихих"));
+        // Muted chats are not counted beside the list, whatever the width.
+        assert!(!screen.contains("●") && !render(&mut app, 96, 30).contains("●"));
     }
 
     #[test]
@@ -2071,10 +2077,14 @@ mod tests {
             found.unwrap()[0].bg
         };
         assert_eq!(badge(" 12 "), super::pal().blue);
-        assert_eq!(badge(" 34 "), super::pal().out);
+        assert_eq!(badge(" 34 "), super::pal().panel);
         assert_eq!(badge(" 7 "), super::pal().blue);
         // An unmuted chat with a mention counts once, as a mention.
-        assert!(render(&mut app, 120, 30).contains("@1 упомин.  !1 со звуком  ●1 тихих"));
+        assert!(render(&mut app, 96, 30).contains("@1 упомин.  !1 со звуком"));
+        // The folder column shows both, and no line above the list repeats them.
+        let screen = render(&mut app, 120, 30);
+        let all = screen.lines().find(|l| l.contains("1 Все чаты")).unwrap();
+        assert!(all.contains("@1 !1") && !screen.contains("упомин."));
         app.picker.open(app.focus, true, &app.chats, &app.folders);
         app.focus = Focus::Search;
         let screen = render(&mut app, 120, 30);
