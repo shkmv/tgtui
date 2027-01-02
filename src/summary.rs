@@ -1,6 +1,7 @@
 use crate::{
     Chat, Client, DefaultTerminal, K, Message, Result, event,
     i18n::t,
+    settings,
     theme::{POLL, Watch},
     tl,
 };
@@ -8,10 +9,10 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -41,14 +42,7 @@ struct Config {
 
 impl Config {
     fn load() -> Result<Self> {
-        let dir = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .map_or_else(
-                || env::var("HOME").map(|h| Path::new(&h).join(".config")),
-                Ok,
-            )?;
-        Self::read(|name| env::var(name).ok(), &dir.join("tgtui/config.json"))
+        Self::read(settings::var, &settings::path()?)
     }
     /// All from the environment when it names a server, else all from the file, so a saved
     /// key never goes to a server set elsewhere.
@@ -56,13 +50,8 @@ impl Config {
         let (base, model, key) = if let Some(base) = var("TGTUI_AI_URL") {
             (Some(base), var("TGTUI_AI_MODEL"), var("TGTUI_AI_KEY"))
         } else {
-            let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-            let file: Value = match fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| named(&e))?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
-                Err(e) => return Err(named(&e).into()),
-            };
-            let get = |name: &str| file[name].as_str().map(String::from);
+            let file = settings::read(path)?;
+            let get = |name: &str| file.get(name)?.as_str().map(String::from);
             (get("ai_url"), get("ai_model"), get("ai_key"))
         };
         Self::new(
@@ -72,16 +61,7 @@ impl Config {
         )
     }
     fn new(base: &str, model: String, key: Option<String>) -> Result<Self> {
-        let url = Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/')))?;
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(url.scheme() == "https" || local && url.scheme() == "http")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(t().bad_ai_url.into());
-        }
+        let url = endpoint(base)?;
         if model.trim().is_empty() || model.contains(char::is_control) {
             return Err(t().bad_ai_model.into());
         }
@@ -134,6 +114,22 @@ impl Config {
     }
 }
 
+/// The request address of the server at `base`, refused unless it is safe to send a key to.
+pub fn endpoint(base: &str) -> Result<Url> {
+    let url = Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/')))
+        .map_err(|_| t().bad_ai_url)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || local && url.scheme() == "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(t().bad_ai_url.into());
+    }
+    Ok(url)
+}
+
 /// Protected, self-destructing and spoiler messages never leave the device.
 fn shareable(m: &Message) -> bool {
     let tl::enums::Message::Message(raw) = &m.raw else {
@@ -182,18 +178,23 @@ async fn collect(client: &Client, chat: &Chat, unread: bool) -> Result<Vec<Value
     Ok(entries)
 }
 
-fn save(path: &Path, text: &str) -> Result<()> {
+/// Writes a file only the user can read.
+pub fn save(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().ok_or(t().no_summary_path)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    // Write aside, then rename, so a crash never leaves a half-written summary.
+    // Write aside, then rename, so a crash never leaves a half-written file.
     let tmp = path.with_extension("tmp");
+    // A leftover one could be a symlink or readable by others, so it is never reused.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
     file.write_all(text.as_bytes())?;
@@ -377,6 +378,7 @@ pub async fn open(
 mod tests {
     use super::*;
     use std::{
+        env,
         io::{BufRead, BufReader, Read},
         net::TcpListener,
         os::unix::fs::PermissionsExt,
@@ -559,6 +561,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tgtui-test-{}", std::process::id()));
         let path = root.join("42/99.txt");
         save(&path, "old").unwrap();
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, "").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
         save(&path, &summary).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "Встреча завтра.");
         assert_eq!(

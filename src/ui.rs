@@ -150,6 +150,84 @@ pub fn summary(f: &mut Frame, title: &str, content: Text<'_>, help: &str, scroll
     f.render_widget(help.fg(pal().blue), pad(footer, 1));
 }
 
+/// The settings with row `selected`, whose value is typed in `edit`. The `notice` takes the
+/// place of the row's description.
+pub fn settings(
+    f: &mut Frame,
+    values: &[String],
+    selected: usize,
+    edit: Option<&Draft>,
+    notice: &str,
+) {
+    let area = f.area();
+    fill(f, area, pal().base);
+    let panel = pad(area, area.width.saturating_sub(84) / 2);
+    let [header, body, about, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(panel);
+    f.render_widget(
+        t().settings_title.fg(pal().base).bg(pal().mint).bold(),
+        header,
+    );
+    let body = pad(body, 1);
+    const LABEL: usize = 20;
+    let room = usize::from(body.width).saturating_sub(LABEL + 2);
+    let mut lines = Vec::new();
+    let mut y = 0;
+    for (i, ((label, _), value)) in t().settings_rows.iter().zip(values).enumerate() {
+        // The interface rows come first, the AI provider starts the second part.
+        if let Some(head) = [0, 3].iter().position(|&first| first == i) {
+            if i > 0 {
+                lines.push(Line::default())
+            }
+            lines.push(Line::from(t().settings_heads[head].fg(pal().dim)));
+        }
+        let line = Line::from(vec![
+            if i == selected { "› " } else { "  " }.fg(pal().mint),
+            format!("{label:<LABEL$}").into(),
+            cut(value, room).fg(pal().blue),
+        ]);
+        if i == selected {
+            y = lines.len() as u16;
+            lines.push(line.bold().bg(pal().active))
+        } else {
+            lines.push(line)
+        }
+    }
+    let scroll = (y + 1).saturating_sub(body.height);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    if let Some(draft) = edit
+        && room > 0
+        && !body.is_empty()
+    {
+        let mut field = row(body, y - scroll);
+        field.x += LABEL as u16 + 2;
+        field.width = room as u16;
+        f.render_widget(Clear, field);
+        fill(f, field, pal().active);
+        one_line(f, field, draft);
+    }
+    let about_text = if notice.is_empty() {
+        t().settings_rows[selected].1.fg(pal().dim)
+    } else {
+        notice.fg(pal().amber)
+    };
+    f.render_widget(
+        Paragraph::new(about_text).wrap(Wrap { trim: false }),
+        pad(about, 1),
+    );
+    let help = if edit.is_some() {
+        t().hint_settings_edit
+    } else {
+        t().hint_settings
+    };
+    f.render_widget(help.fg(pal().blue), pad(footer, 1));
+}
+
 impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         self.draw_frame(f, false)
@@ -3404,7 +3482,7 @@ mod tests {
         };
         assert!(app.arrived(3, sent));
         assert!(!app.bell.take(now));
-        // `TGTUI_SOUND=0` turns it off.
+        // `TGTUI_SOUND=0` or the settings turn it off.
         app.bell.enabled = false;
         assert!(!ring(&mut app, 2, 50, now, new));
     }

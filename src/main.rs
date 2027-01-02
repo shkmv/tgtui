@@ -3,6 +3,7 @@ mod folders;
 mod i18n;
 mod photo;
 mod picker;
+mod settings;
 mod summary;
 mod theme;
 mod ui;
@@ -1311,13 +1312,6 @@ struct Bell {
 }
 
 impl Bell {
-    /// On unless `TGTUI_SOUND=0`.
-    fn from_env() -> Self {
-        Self {
-            enabled: env::var("TGTUI_SOUND").map_or(true, |v| v.trim() != "0"),
-            ..Self::default()
-        }
-    }
     /// Returns true when the bell should ring now. A request within `BELL_GAP` of the last
     /// bell is dropped, not delayed.
     fn take(&mut self, now: Instant) -> bool {
@@ -3156,6 +3150,18 @@ impl App {
                 };
                 continue;
             }
+            if matches!(key, K::Char(',' | 'б'))
+                && matches!(self.focus, Focus::Folders | Focus::History | Focus::Chats)
+                && !self.overlay()
+            {
+                self.status = match settings::open(terminal, self, &mut watch) {
+                    Ok(()) => String::new(),
+                    Err(e) => e.to_string(),
+                };
+                // The open chat may need its labels in another language.
+                next = Instant::now();
+                continue;
+            }
             let old_load = self.load;
             let sending =
                 self.focus == Focus::Write && !self.markdown && self.path.is_none() && key == SEND;
@@ -3279,7 +3285,11 @@ async fn main() -> Result<()> {
         println!("tgtui {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    i18n::init();
+    // A broken file must not keep the client from starting: the settings screen reports it.
+    let config = settings::path()
+        .and_then(|path| settings::read(&path))
+        .unwrap_or_default();
+    i18n::init(settings::lang(&config));
     let (client, updates) = login().await?;
     // Fetched once so saved summaries open offline.
     let summaries = data_dir()?
@@ -3290,7 +3300,10 @@ async fn main() -> Result<()> {
         summaries,
         dense: dense_file.exists(),
         dense_file: Some(dense_file),
-        bell: Bell::from_env(),
+        bell: Bell {
+            enabled: settings::sound(settings::var("TGTUI_SOUND"), &config),
+            ..Bell::default()
+        },
         ..App::default()
     };
     app.dialogs(&client).await?;

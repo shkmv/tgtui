@@ -1,4 +1,4 @@
-//! Interface language, picked once at startup from the locale. Only the client's own
+//! Interface language, picked from the settings or the locale. Only the client's own
 //! labels are translated: messages, chat titles and summary data stay as they are.
 
 /// Variables checked in order; the first non-empty one decides, like POSIX locales.
@@ -37,19 +37,34 @@ impl Lang {
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
-static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+#[cfg(not(test))]
+static LANG: std::sync::RwLock<Lang> = std::sync::RwLock::new(Lang::En);
 
-/// Reads the language from the environment. Call before any text is shown.
-#[cfg_attr(test, allow(dead_code))]
-pub fn init() {
+/// Picks the language: `TGTUI_LANG`, then the `saved` choice, then the locale. Call before
+/// any text is shown and after the choice changes.
+pub fn init(saved: Option<&str>) {
     let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
-    let _ = LANG.set(Lang::detect(var));
+    let lang = Lang::detect(|name| {
+        let value = var(name);
+        if name == VARS[0] {
+            value
+                .filter(|v| !v.trim().is_empty())
+                .or(saved.map(String::from))
+        } else {
+            value
+        }
+    });
+    #[cfg(not(test))]
+    {
+        *LANG.write().unwrap() = lang
+    }
+    #[cfg(test)]
+    TEST_LANG.set(lang);
 }
 
 #[cfg(not(test))]
 pub fn lang() -> Lang {
-    LANG.get().copied().unwrap_or_default()
+    *LANG.read().unwrap()
 }
 
 #[cfg(test)]
@@ -281,6 +296,23 @@ pub struct Text {
     pub hint_notice: &'static str,
     pub hint_summary: &'static str,
     pub hint_abort: &'static str,
+    // Settings screen.
+    pub settings_title: &'static str,
+    /// Headings above the first row and above the AI provider.
+    pub settings_heads: [&'static str; 2],
+    /// Label and description of each row, in the order of `settings::ROWS`.
+    pub settings_rows: [(&'static str, &'static str); 7],
+    pub hint_settings: &'static str,
+    pub hint_settings_edit: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub auto: &'static str,
+    pub not_set: &'static str,
+    /// Followed by the name of the environment variable.
+    pub set_by: &'static str,
+    pub own_server: &'static str,
+    pub pick_provider: &'static str,
+    pub server_changed: &'static str,
     pub preparing: &'static str,
     pub save_failed: &'static str,
     pub error: &'static str,
@@ -420,8 +452,8 @@ pub const EN: Text = Text {
     unread_divider: " Unread ",
     new_divider: " New ",
     hint_photo: "Esc close photo",
-    hint_folders: "j/k folder   l open   Esc back   1-9 folder   / search   n next chat   q quit",
-    hint_chats: "h folders   f folders   1-9 folder   / search   n next chat   s summary   j/k chats   l open   U read/unread   M mute/unmute   t one line   q quit",
+    hint_folders: "j/k folder   l open   Esc back   1-9 folder   / search   n next chat   , settings   q quit",
+    hint_chats: "h folders   f folders   1-9 folder   / search   n next chat   s summary   , settings   j/k chats   l open   U read/unread   M mute/unmute   t one line   q quit",
     hint_search: "↑↓ select   Enter open   Esc back   Ctrl+n/p select",
     hint_forward_pick: "↑↓ select   Enter choose   Esc cancel   Ctrl+n/p select",
     hint_forward: "F2 forward   Esc cancel",
@@ -442,10 +474,10 @@ pub const EN: Text = Text {
     important: "◆ Important",
     decision: "✓ Decision",
     question: "? Question",
-    need_ai_url: "Set ai_url and ai_model in ~/.config/tgtui/config.json. See the README.",
-    need_ai_model: "Set the model: ai_model or TGTUI_AI_MODEL",
+    need_ai_url: "Choose an AI provider and a model in the settings: the , key in the chat list.",
+    need_ai_model: "Set the model in the settings or in TGTUI_AI_MODEL",
     bad_ai_url: "Use a base HTTPS URL without a key or parameters. HTTP is allowed only for localhost.",
-    bad_ai_model: "Check the model: ai_model or TGTUI_AI_MODEL",
+    bad_ai_model: "Check the model in the settings or in TGTUI_AI_MODEL",
     api_http: "API returned HTTP",
     api_too_big: "API response too large",
     api_no_text: "No text in the API response",
@@ -472,6 +504,42 @@ pub const EN: Text = Text {
     hint_notice: "Esc back   j/k scroll",
     hint_summary: "r latest   u unread   j/k scroll   Esc back",
     hint_abort: "Esc abort",
+    settings_title: " Settings ",
+    settings_heads: ["Interface", "AI for chat summaries"],
+    settings_rows: [
+        ("Language", "Auto follows the system locale."),
+        (
+            "Sound",
+            "Terminal bell for new messages in chats that are not muted.",
+        ),
+        (
+            "One-line chat list",
+            "Hides the last messages, so more chats fit.",
+        ),
+        (
+            "Provider",
+            "Each server keeps its own model and key. Messages are sent only after you confirm a summary.",
+        ),
+        (
+            "Server URL",
+            "Any OpenAI-compatible API. An empty URL removes the server together with its key.",
+        ),
+        ("Model", "The model name exactly as the provider lists it."),
+        (
+            "API key",
+            "Kept as plain text in config.json, which only you can read. Local models usually need none.",
+        ),
+    ],
+    hint_settings: "j/k select   Enter change   h/l previous, next   Esc back",
+    hint_settings_edit: "Enter save   Esc cancel   Ctrl+V paste   Ctrl+U clear",
+    on: "on",
+    off: "off",
+    auto: "auto",
+    not_set: "not set",
+    set_by: "Set by the variable",
+    own_server: "own server",
+    pick_provider: "Choose a provider or enter a server URL first",
+    server_changed: "The server was changed outside this screen, nothing saved. Check it and try again.",
     preparing: "Preparing summary…",
     save_failed: "Could not save the summary",
     error: "Error",
@@ -611,8 +679,8 @@ pub const RU: Text = Text {
     unread_divider: " Непрочитанные ",
     new_divider: " Новые ",
     hint_photo: "Esc закрыть фото",
-    hint_folders: "j/k папка   l открыть   Esc назад   1-9 раздел   / поиск   n следующий чат   q выход",
-    hint_chats: "h папки   f папки   1-9 раздел   / поиск   n следующий чат   s сводка   j/k чаты   l открыть   U прочитано/нет   M звук   t в одну строку   q выход",
+    hint_folders: "j/k папка   l открыть   Esc назад   1-9 раздел   / поиск   n следующий чат   , настройки   q выход",
+    hint_chats: "h папки   f папки   1-9 раздел   / поиск   n следующий чат   s сводка   , настройки   j/k чаты   l открыть   U прочитано/нет   M звук   t в одну строку   q выход",
     hint_search: "↑↓ выбор   Enter открыть   Esc назад   Ctrl+n/p выбор",
     hint_forward_pick: "↑↓ выбор   Enter выбрать   Esc отмена   Ctrl+n/p выбор",
     hint_forward: "F2 переслать   Esc отмена",
@@ -633,10 +701,10 @@ pub const RU: Text = Text {
     important: "◆ Важно",
     decision: "✓ Решение",
     question: "? Вопрос",
-    need_ai_url: "Задайте ai_url и ai_model в ~/.config/tgtui/config.json. Пример в docs/manual.ru.md.",
-    need_ai_model: "Задайте модель: ai_model или TGTUI_AI_MODEL",
+    need_ai_url: "Выберите ИИ-провайдера и модель в настройках: клавиша , в списке чатов.",
+    need_ai_model: "Задайте модель в настройках или в TGTUI_AI_MODEL",
     bad_ai_url: "Нужен базовый HTTPS URL без ключа и параметров. HTTP разрешён только для localhost.",
-    bad_ai_model: "Проверьте модель: ai_model или TGTUI_AI_MODEL",
+    bad_ai_model: "Проверьте модель в настройках или в TGTUI_AI_MODEL",
     api_http: "API вернул HTTP",
     api_too_big: "Слишком большой ответ API",
     api_no_text: "Нет текста в ответе API",
@@ -670,6 +738,42 @@ pub const RU: Text = Text {
     hint_notice: "Esc назад   j/k прокрутка",
     hint_summary: "r последние   u непрочитанные   j/k прокрутка   Esc назад",
     hint_abort: "Esc прервать",
+    settings_title: " Настройки ",
+    settings_heads: ["Интерфейс", "ИИ для сводок чатов"],
+    settings_rows: [
+        ("Язык", "Авто — по локали системы."),
+        (
+            "Звук",
+            "Сигнал терминала о новых сообщениях в чатах с включёнными уведомлениями.",
+        ),
+        (
+            "Чаты в одну строку",
+            "Скрывает последние сообщения, и на экран помещается больше чатов.",
+        ),
+        (
+            "Провайдер",
+            "У каждого сервера свои модель и ключ. Сообщения передаются, только когда вы подтвердите сводку.",
+        ),
+        (
+            "Адрес сервера",
+            "Любой API, совместимый с OpenAI. Пустой адрес удаляет сервер вместе с ключом.",
+        ),
+        ("Модель", "Имя модели точно как у провайдера."),
+        (
+            "Ключ API",
+            "Хранится открытым текстом в config.json, доступном только вам. Локальным моделям обычно не нужен.",
+        ),
+    ],
+    hint_settings: "j/k выбор   Enter изменить   h/l назад, вперёд   Esc закрыть",
+    hint_settings_edit: "Enter сохранить   Esc отмена   Ctrl+V вставить   Ctrl+U очистить",
+    on: "вкл",
+    off: "выкл",
+    auto: "авто",
+    not_set: "не задано",
+    set_by: "Задано переменной",
+    own_server: "свой сервер",
+    pick_provider: "Сначала выберите провайдера или введите адрес сервера",
+    server_changed: "Сервер изменён вне этого экрана, ничего не сохранено. Проверьте его и повторите.",
     preparing: "Готовлю сводку…",
     save_failed: "Не удалось сохранить сводку",
     error: "Ошибка",

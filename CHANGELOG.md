@@ -2,6 +2,11 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- New settings screen, opened with `,`: language, sound, one-line chat list and the AI provider for summaries
+- AI providers to choose from: Ollama, OpenAI, Anthropic, Gemini, DeepSeek, Mistral, OpenRouter or any OpenAI-compatible server by its URL. Each keeps its own model and key
+
 ## [0.4.4] - 2027-01-01
 
 - A calmer chat list: blank lines between chats, bold titles only for chats with `@` or `!`, colored initials without a fill, no "group", "channel" or "bot" after the title

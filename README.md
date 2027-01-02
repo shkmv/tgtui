@@ -51,7 +51,7 @@ Get your own `api_id` and `api_hash` at [my.telegram.org/apps](https://my.telegr
 
 The session is stored in `~/.local/share/tgtui/`. **Keep that directory private: a copy of it gives access to your account.** To revoke access, end the session under Devices in Telegram.
 
-The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=ru` to override it, and `TGTUI_SOUND=0` to turn off the bell.
+The interface language follows your locale. Press `,` to change it, the bell and other settings. `TGTUI_LANG=en` or `ru` and `TGTUI_SOUND=0` override the settings.
 
 ## Keys
 
@@ -67,13 +67,16 @@ The interface language follows your locale. Set `TGTUI_LANG=en` or `TGTUI_LANG=r
 | R / F / e / y / v | Reply, forward, react, copy, select several |
 | Ctrl+Z | Delete the message you just sent or forwarded, for everyone (10 seconds) |
 | s | Chat summary |
+| , | Settings |
 | Esc / q | Back, quit |
 
 Hints at the bottom of the screen show what works in the current mode.
 
 ## Chat summaries
 
-Off until you configure them in `~/.config/tgtui/config.json`:
+Off until you press `,` and choose an AI provider: Ollama, OpenAI, Anthropic, Gemini, DeepSeek, Mistral, OpenRouter, or any OpenAI-compatible server by its URL. Then enter the model and, if the server needs one, the API key. Each provider keeps its own model and key.
+
+The settings are saved in `~/.config/tgtui/config.json`, which you can also edit by hand:
 
 ```json
 {
@@ -82,7 +85,7 @@ Off until you configure them in `~/.config/tgtui/config.json`:
 }
 ```
 
-Add `"ai_key"` if the server needs one, and `chmod 600` the file, since the key is stored as plain text. Remote servers must use HTTPS.
+The key is `"ai_key"`. It is stored as plain text, so `chmod 600` a file you create yourself. Remote servers must use HTTPS.
 
 Message texts are sent to the server you configure, and only after you confirm each request. Summaries are written in Russian and saved locally.
 
