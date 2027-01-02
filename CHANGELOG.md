@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2027-01-02
 
 - New settings screen, opened with `,`: language, sound, one-line chat list and the AI provider for summaries
 - AI providers to choose from: Ollama, OpenAI, Anthropic, Gemini, DeepSeek, Mistral, OpenRouter or any OpenAI-compatible server by its URL. Each keeps its own model and key
@@ -68,6 +68,7 @@ First public release.
 - English and Russian interface, colors of the current Omarchy theme
 - `api_id` is asked for once and remembered after login
 
+[0.5.0]: https://github.com/shkmv/tgtui/releases/tag/v0.5.0
 [0.4.4]: https://github.com/shkmv/tgtui/releases/tag/v0.4.4
 [0.4.3]: https://github.com/shkmv/tgtui/releases/tag/v0.4.3
 [0.4.2]: https://github.com/shkmv/tgtui/releases/tag/v0.4.2
